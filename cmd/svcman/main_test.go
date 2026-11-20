@@ -31,7 +31,7 @@ func TestRunDispatch(t *testing.T) {
 		{name: "run with config", args: []string{"run", "-config", "/tmp/x.yaml"}, wantCode: exitError, wantStderr: "not implemented"},
 		{name: "trust-host stub", args: []string{"trust-host"}, wantCode: exitError, wantStderr: "svcman trust-host: not implemented"},
 		{name: "status stub", args: []string{"status"}, wantCode: exitError, wantStderr: "svcman status: not implemented"},
-		{name: "validate stub", args: []string{"validate", "system/"}, wantCode: exitError, wantStderr: "svcman validate: not implemented"},
+		{name: "validate nonexistent dir", args: []string{"validate", "/nonexistent/svcman-dir"}, wantCode: exitError, wantStderr: "svcman validate:"},
 		{name: "validate missing dir", args: []string{"validate"}, wantCode: exitUsage, wantStderr: "expected exactly one directory argument"},
 		{name: "validate has no config flag", args: []string{"validate", "-config", "x", "dir"}, wantCode: exitUsage, wantStderr: "flag provided but not defined: -config"},
 		{name: "unknown flag", args: []string{"run", "-nope"}, wantCode: exitUsage, wantStderr: "flag provided but not defined: -nope"},

@@ -11,7 +11,11 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sort"
+	"strings"
 	"syscall"
+
+	"github.com/dima/svcman/internal/quadlet"
 )
 
 // version is set at build time via -ldflags "-X main.version=...".
@@ -155,11 +159,47 @@ func cmdTrustHost(_ context.Context, _ env, _ string, args []string) error {
 	return errNotImplemented
 }
 
-func cmdValidate(_ context.Context, _ env, _ string, args []string) error {
+func cmdValidate(_ context.Context, e env, _ string, args []string) error {
 	if len(args) != 1 {
 		return usageError{msg: "expected exactly one directory argument"}
 	}
-	return errNotImplemented
+	tree, readIssues, err := quadlet.ReadDir(args[0])
+	if err != nil {
+		return err
+	}
+	rep := quadlet.Validate(tree)
+	errs := append(readIssues, rep.Errors...)
+	sort.SliceStable(errs, func(a, b int) bool {
+		if errs[a].File != errs[b].File {
+			return errs[a].File < errs[b].File
+		}
+		return errs[a].Line < errs[b].Line
+	})
+
+	for _, i := range errs {
+		_, _ = fmt.Fprintln(e.stdout, i.String())
+	}
+	for _, w := range rep.Warnings {
+		_, _ = fmt.Fprintln(e.stdout, "warning: "+w.String())
+	}
+
+	counts := map[quadlet.Kind]int{}
+	for _, f := range rep.Files {
+		counts[f.Kind]++
+	}
+	dropIns := counts[quadlet.KindUnitDropIn] + counts[quadlet.KindPrefixDropIn] + counts[quadlet.KindTypeDropIn]
+	units := rep.UnitList()
+	_, _ = fmt.Fprintf(e.stdout, "%d files (%d quadlet, %d drop-in, %d support), %d units",
+		len(tree), counts[quadlet.KindQuadlet], dropIns, counts[quadlet.KindSupport]+counts[quadlet.KindMarker], len(units))
+	if len(units) > 0 {
+		_, _ = fmt.Fprintf(e.stdout, ": %s", strings.Join(units, " "))
+	}
+	_, _ = fmt.Fprintf(e.stdout, "\n%d errors, %d warnings\n", len(errs), len(rep.Warnings))
+
+	if len(errs) > 0 {
+		return fmt.Errorf("validation failed with %d errors", len(errs))
+	}
+	return nil
 }
 
 func cmdStatus(_ context.Context, _ env, _ string, args []string) error {

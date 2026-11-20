@@ -1,6 +1,8 @@
 package quadlet
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -312,5 +314,44 @@ func TestIssueString(t *testing.T) {
 	}
 	if KindPrefixDropIn.String() != "prefix drop-in" || KindSupport.String() != "support" {
 		t.Error("Kind.String")
+	}
+}
+
+func TestReadDir(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, c string) {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("web/nginx.container", ctr)
+	mustWrite("web/conf/a.conf", "x")
+	mustWrite(".git/HEAD", "ref")
+	mustWrite("sub/.git/keep", "kept") // only the root .git is skipped
+	if err := os.Symlink("web", filepath.Join(dir, "lnk")); err != nil {
+		t.Fatal(err)
+	}
+
+	tree, issues, err := ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Tree{"web/nginx.container": []byte(ctr), "web/conf/a.conf": []byte("x"), "sub/.git/keep": []byte("kept")}
+	if !reflect.DeepEqual(tree, want) {
+		t.Errorf("tree = %v, want %v", tree, want)
+	}
+	if len(issues) != 1 || issues[0].File != "lnk" || !strings.Contains(issues[0].Msg, "symlink") {
+		t.Errorf("issues = %v", issues)
+	}
+
+	if _, _, err := ReadDir(filepath.Join(dir, "missing")); err == nil {
+		t.Error("expected error for missing dir")
+	}
+	if _, _, err := ReadDir(filepath.Join(dir, "web/conf/a.conf")); err == nil {
+		t.Error("expected error for a file")
 	}
 }
