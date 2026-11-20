@@ -1,0 +1,316 @@
+package quadlet
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
+
+const ctr = "[Container]\nImage=nginx\n"
+
+func TestClassify(t *testing.T) {
+	tests := []struct {
+		path string
+		want File
+	}{
+		{"web/nginx.container", File{Kind: KindQuadlet, Type: "container", Name: "nginx"}},
+		{"data.volume", File{Kind: KindQuadlet, Type: "volume", Name: "data"}},
+		{"a.artifact", File{Kind: KindQuadlet, Type: "artifact", Name: "a"}},
+		{"web/nginx.container.d/10.conf", File{Kind: KindUnitDropIn, Type: "container", Name: "nginx", DropInDir: "nginx.container.d"}},
+		{"foo-.container.d/10.conf", File{Kind: KindPrefixDropIn, Type: "container", Name: "foo-", DropInDir: "foo-.container.d"}},
+		{"container.d/10-common.conf", File{Kind: KindTypeDropIn, Type: "container", DropInDir: "container.d"}},
+		{"sub/network.d/x.conf", File{Kind: KindTypeDropIn, Type: "network", DropInDir: "network.d"}},
+		{".svcman-allow-empty", File{Kind: KindMarker}},
+		{"sub/.svcman-allow-empty", File{Kind: KindSupport}},
+		{"web/conf/nginx.conf", File{Kind: KindSupport}},
+		{"nginx.container.d/readme.txt", File{Kind: KindSupport}},
+		{"nginx.container.d/sub/x.conf", File{Kind: KindSupport}},
+		{"foo.service.d/x.conf", File{Kind: KindSupport}},
+		{"x.conf", File{Kind: KindSupport}},
+		{"app.yaml", File{Kind: KindSupport}},
+		{"Containerfile", File{Kind: KindSupport}},
+		{".container", File{Kind: KindSupport}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			tt.want.Path = tt.path
+			if got := Classify(tt.path); got != tt.want {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDefaultUnitNames(t *testing.T) {
+	tree := Tree{
+		"a/foo.container": []byte(ctr),
+		"b/kb.kube":       []byte("[Kube]\nYaml=k.yaml\n"),
+		"v.volume":        []byte("[Volume]\n"),
+		"n.network":       []byte("[Network]\n"),
+		"p.pod":           []byte("[Pod]\n"),
+		"b.build":         []byte("[Build]\nImageTag=x\n"),
+		"i.image":         []byte("[Image]\nImage=x\n"),
+		"ar.artifact":     []byte("[Artifact]\nArtifact=x\n"),
+		"README.md":       []byte("hi"),
+	}
+	want := map[string]string{
+		"a/foo.container": "foo.service",
+		"b/kb.kube":       "kb.service",
+		"v.volume":        "v-volume.service",
+		"n.network":       "n-network.service",
+		"p.pod":           "p-pod.service",
+		"b.build":         "b-build.service",
+		"i.image":         "i-image.service",
+		"ar.artifact":     "ar-artifact.service",
+	}
+	r := Validate(tree)
+	if len(r.Errors) != 0 {
+		t.Fatalf("errors: %v", r.Errors)
+	}
+	if !reflect.DeepEqual(r.Units, want) {
+		t.Errorf("units:\n got %v\nwant %v", r.Units, want)
+	}
+	if !reflect.DeepEqual(UnitNames(tree), want) {
+		t.Error("UnitNames differs from Validate")
+	}
+	if got := len(r.UnitList()); got != len(want) {
+		t.Errorf("UnitList = %d", got)
+	}
+}
+
+func TestServiceNameFromBaseFile(t *testing.T) {
+	tree := Tree{
+		"web.container":   []byte("[Container]\nImage=x\nServiceName=frontend\n"),
+		"data.volume":     []byte("[Volume]\nServiceName=store\n"),
+		"other.container": []byte("[Container]\nImage=x\n[Service]\nServiceName=ignored\n"),
+		"empty.container": []byte("[Container]\nImage=x\nServiceName=\n"),
+	}
+	want := map[string]string{
+		"web.container":   "frontend.service",
+		"data.volume":     "store.service",
+		"other.container": "other.service",
+		"empty.container": "empty.service",
+	}
+	r := Validate(tree)
+	if len(r.Errors) != 0 {
+		t.Fatalf("errors: %v", r.Errors)
+	}
+	if !reflect.DeepEqual(r.Units, want) {
+		t.Errorf("got %v, want %v", r.Units, want)
+	}
+}
+
+func TestValidateErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		tree Tree
+		want []string // expected Issue strings, in order
+	}{
+		{
+			name: "parse error",
+			tree: Tree{"a/web.container": []byte("[Container]\nImage=x\nbroken\n")},
+			want: []string{`a/web.container:3: expected Key=Value, got "broken"`},
+		},
+		{
+			name: "drop-in parse error",
+			tree: Tree{"web.container": []byte(ctr), "web.container.d/x.conf": []byte("nope\n")},
+			want: []string{`web.container.d/x.conf:1: expected Key=Value, got "nope"`},
+		},
+		{
+			name: "missing type section",
+			tree: Tree{"db.volume": []byte("[Unit]\nDescription=x\n")},
+			want: []string{"db.volume: missing [Volume] section"},
+		},
+		{
+			name: "missing artifact section",
+			tree: Tree{"a.artifact": []byte("[Container]\n")},
+			want: []string{"a.artifact: missing [Artifact] section"},
+		},
+		{
+			name: "ServiceName in drop-in",
+			tree: Tree{
+				"web.container":           []byte(ctr),
+				"web.container.d/10.conf": []byte("[Container]\nEnv=A=1\nServiceName=x\n"),
+				"container.d/20.conf":     []byte("[Service]\nServiceName=y\n"),
+			},
+			want: []string{
+				"container.d/20.conf:2: ServiceName= is not allowed in drop-ins",
+				"web.container.d/10.conf:3: ServiceName= is not allowed in drop-ins",
+			},
+		},
+		{
+			name: "duplicate base filename",
+			tree: Tree{"a/web.container": []byte(ctr), "b/web.container": []byte(ctr)},
+			want: []string{
+				`b/web.container: duplicate base filename "web.container", also at a/web.container (quadlet would drop one)`,
+				"b/web.container: unit name web.service is also generated by a/web.container",
+			},
+		},
+		{
+			name: "duplicate drop-in",
+			tree: Tree{
+				"a/container.d/10.conf": []byte("[Container]\n"),
+				"b/container.d/10.conf": []byte("[Container]\n"),
+				"b/container.d/20.conf": []byte("[Container]\n"),
+			},
+			want: []string{"b/container.d/10.conf: duplicate drop-in container.d/10.conf, also at a/container.d/10.conf (quadlet would mask one)"},
+		},
+		{
+			name: "template quadlet",
+			tree: Tree{"web@.container": []byte(ctr)},
+			want: []string{"web@.container: templates (@) are not supported"},
+		},
+		{
+			name: "template drop-in dir",
+			tree: Tree{"web@.container": []byte(ctr), "web@.container.d/x.conf": []byte("[Container]\n")},
+			want: []string{
+				"web@.container: templates (@) are not supported",
+				`web@.container.d/x.conf: templates (@) are not supported in drop-in directory "web@.container.d"`,
+			},
+		},
+		{
+			name: "orphan per-unit drop-in",
+			tree: Tree{"web.container": []byte(ctr), "api.container.d/x.conf": []byte("[Container]\n")},
+			want: []string{"api.container.d/x.conf: drop-in has no matching api.container"},
+		},
+		{
+			name: "per-unit drop-in of wrong type",
+			tree: Tree{"web.container": []byte(ctr), "web.volume.d/x.conf": []byte("[Volume]\n")},
+			want: []string{"web.volume.d/x.conf: drop-in has no matching web.volume"},
+		},
+		{
+			name: "unit name collision across types",
+			tree: Tree{"web.container": []byte(ctr), "web.kube": []byte("[Kube]\nYaml=y\n")},
+			want: []string{"web.kube: unit name web.service is also generated by web.container"},
+		},
+		{
+			name: "unit name collision via ServiceName",
+			tree: Tree{"a.container": []byte(ctr), "b.container": []byte("[Container]\nServiceName=a\n")},
+			want: []string{"b.container: unit name a.service is also generated by a.container"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := Validate(tt.tree)
+			var got []string
+			for _, e := range r.Errors {
+				got = append(got, e.String())
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("errors:\n got %q\nwant %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestValidateReportsAllErrors(t *testing.T) {
+	tree := Tree{
+		"a.container":          []byte("bad\n"),
+		"b@.container":         []byte(ctr),
+		"c.volume":             []byte("[Unit]\n"),
+		"x.container.d/1.conf": []byte("[Container]\n"),
+	}
+	if got := len(Validate(tree).Errors); got != 4 {
+		t.Errorf("got %d errors, want 4: %v", got, Validate(tree).Errors)
+	}
+}
+
+func TestCrossDirectoryUnitDropIn(t *testing.T) {
+	tree := Tree{
+		"web/nginx.container":                []byte(ctr),
+		"overrides/nginx.container.d/a.conf": []byte("[Container]\nEnv=A=1\n"),
+	}
+	r := Validate(tree)
+	if len(r.Errors) != 0 || len(r.Warnings) != 0 {
+		t.Errorf("errors %v warnings %v", r.Errors, r.Warnings)
+	}
+}
+
+func TestPrefixDropIn(t *testing.T) {
+	tree := Tree{
+		"foo.container":           []byte(ctr),
+		"foo-bar.container":       []byte(ctr),
+		"foo-.container.d/a.conf": []byte("[Container]\n"),
+		"bar-.container.d/a.conf": []byte("[Container]\n"),
+		"foo-.volume.d/a.conf":    []byte("[Volume]\n"),
+	}
+	r := Validate(tree)
+	if len(r.Errors) != 0 {
+		t.Fatalf("errors: %v", r.Errors)
+	}
+	var got []string
+	for _, w := range r.Warnings {
+		got = append(got, w.String())
+	}
+	want := []string{
+		"bar-.container.d/a.conf: prefix drop-in bar-.container.d matches no container file",
+		"foo-.volume.d/a.conf: prefix drop-in foo-.volume.d matches no volume file",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("warnings:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestPrefixMatchingUsesBaseFilename(t *testing.T) {
+	// ServiceName= does not affect prefix matching
+	tree := Tree{
+		"web.container":           []byte("[Container]\nServiceName=foo-web\n"),
+		"foo-.container.d/a.conf": []byte("[Container]\n"),
+	}
+	r := Validate(tree)
+	if len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0].Msg, "matches no container") {
+		t.Errorf("warnings: %v", r.Warnings)
+	}
+}
+
+func TestAppliesTo(t *testing.T) {
+	tests := []struct {
+		path, typ, name string
+		want            bool
+	}{
+		{"foo-.container.d/a.conf", "container", "foo-bar", true},
+		{"foo-.container.d/a.conf", "container", "foo-bar-baz", true},
+		{"foo-.container.d/a.conf", "container", "foo", false},
+		{"foo-.container.d/a.conf", "container", "foobar", false},
+		{"foo-.container.d/a.conf", "volume", "foo-bar", false},
+		{"foo-bar-.container.d/a.conf", "container", "foo-bar-baz", true},
+		{"container.d/a.conf", "container", "anything", true},
+		{"container.d/a.conf", "pod", "anything", false},
+		{"x/web.container.d/a.conf", "container", "web", true},
+		{"x/web.container.d/a.conf", "container", "web2", false},
+		{"web.container", "container", "web", false},
+	}
+	for _, tt := range tests {
+		if got := Classify(tt.path).AppliesTo(tt.typ, tt.name); got != tt.want {
+			t.Errorf("%s applies to %s.%s = %v, want %v", tt.path, tt.name, tt.typ, got, tt.want)
+		}
+	}
+}
+
+func TestSupportAndMarkerNotParsed(t *testing.T) {
+	tree := Tree{
+		"web.container":       []byte(ctr),
+		"web/conf/nginx.conf": []byte("not ini at all {"),
+		"app.yaml":            []byte("::"),
+		".svcman-allow-empty": nil,
+	}
+	r := Validate(tree)
+	if len(r.Errors) != 0 {
+		t.Errorf("errors: %v", r.Errors)
+	}
+	if r.Files[".svcman-allow-empty"].Kind != KindMarker || r.Files["app.yaml"].Kind != KindSupport {
+		t.Errorf("files: %v", r.Files)
+	}
+}
+
+func TestIssueString(t *testing.T) {
+	if s := (Issue{File: "a", Line: 3, Msg: "m"}).String(); s != "a:3: m" {
+		t.Error(s)
+	}
+	if s := (Issue{File: "a", Msg: "m"}).String(); s != "a: m" {
+		t.Error(s)
+	}
+	if KindPrefixDropIn.String() != "prefix drop-in" || KindSupport.String() != "support" {
+		t.Error("Kind.String")
+	}
+}
