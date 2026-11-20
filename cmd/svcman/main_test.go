@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -29,7 +31,7 @@ func TestRunDispatch(t *testing.T) {
 		{name: "version", args: []string{"version"}, wantCode: exitOK, wantStdout: "svcman dev"},
 		{name: "run stub", args: []string{"run"}, wantCode: exitError, wantStderr: "svcman run: not implemented"},
 		{name: "run with config", args: []string{"run", "-config", "/tmp/x.yaml"}, wantCode: exitError, wantStderr: "not implemented"},
-		{name: "trust-host stub", args: []string{"trust-host"}, wantCode: exitError, wantStderr: "svcman trust-host: not implemented"},
+		{name: "trust-host missing config", args: []string{"trust-host", "-config", "/nonexistent/svcman.yaml"}, wantCode: exitError, wantStderr: "svcman trust-host: read config"},
 		{name: "status stub", args: []string{"status"}, wantCode: exitError, wantStderr: "svcman status: not implemented"},
 		{name: "validate nonexistent dir", args: []string{"validate", "/nonexistent/svcman-dir"}, wantCode: exitError, wantStderr: "svcman validate:"},
 		{name: "validate missing dir", args: []string{"validate"}, wantCode: exitUsage, wantStderr: "expected exactly one directory argument"},
@@ -74,5 +76,16 @@ func TestConfigFlagPassed(t *testing.T) {
 	}
 	if got != "/x/c.yaml" {
 		t.Errorf("config = %q, want /x/c.yaml", got)
+	}
+}
+
+func TestTrustHostRejectsHTTPS(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfg, []byte("repo:\n  url: https://example.com/r.git\nstate_dir: "+t.TempDir()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runArgs(t, "trust-host", "-config", cfg)
+	if code != exitError || !strings.Contains(stderr, "not an ssh url") {
+		t.Fatalf("code = %d, stderr = %s", code, stderr)
 	}
 }

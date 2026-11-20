@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/dima/svcman/internal/config"
+	"github.com/dima/svcman/internal/hostkeys"
 	"github.com/dima/svcman/internal/quadlet"
 )
 
@@ -152,11 +154,15 @@ func cmdRun(_ context.Context, _ env, _ string, args []string) error {
 	return errNotImplemented
 }
 
-func cmdTrustHost(_ context.Context, _ env, _ string, args []string) error {
+func cmdTrustHost(ctx context.Context, e env, configPath string, args []string) error {
 	if err := noArgs(args); err != nil {
 		return err
 	}
-	return errNotImplemented
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	return hostkeys.Trust(ctx, hostkeys.Options{URL: cfg.Repo.URL, StateDir: cfg.StateDir, In: e.stdin, Out: e.stdout})
 }
 
 func cmdValidate(_ context.Context, e env, _ string, args []string) error {
