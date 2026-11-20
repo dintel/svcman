@@ -1,0 +1,170 @@
+// Command svcman keeps podman quadlet files in /etc/containers/systemd in sync
+// with a git repository.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+)
+
+// version is set at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
+const defaultConfigPath = "/etc/svcman/config.yaml"
+
+// exit codes
+const (
+	exitOK    = 0
+	exitError = 1
+	exitUsage = 2
+)
+
+var errNotImplemented = errors.New("not implemented")
+
+// env carries the process-level dependencies of a subcommand.
+type env struct {
+	stdin  io.Reader
+	stdout io.Writer
+	stderr io.Writer
+	log    *slog.Logger
+}
+
+type command struct {
+	name    string
+	summary string
+	// usesConfig adds the -config flag to the subcommand's flag set
+	usesConfig bool
+	// args describes positional arguments in usage text
+	args string
+	run  func(ctx context.Context, e env, configPath string, args []string) error
+}
+
+var commands = []command{
+	{name: "run", summary: "run the sync daemon", usesConfig: true, run: cmdRun},
+	{name: "trust-host", summary: "scan and confirm the repo's SSH host keys", usesConfig: true, run: cmdTrustHost},
+	{name: "validate", summary: "validate a quadlet directory (for CI)", args: "<dir>", run: cmdValidate},
+	{name: "status", summary: "print the last reconcile state", usesConfig: true, run: cmdStatus},
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+// run dispatches to a subcommand and returns the process exit code.
+func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		usage(stderr)
+		return exitUsage
+	}
+	name := args[0]
+	if name == "-h" || name == "-help" || name == "--help" || name == "help" {
+		usage(stdout)
+		return exitOK
+	}
+	if name == "-version" || name == "--version" || name == "version" {
+		_, _ = fmt.Fprintln(stdout, "svcman", version)
+		return exitOK
+	}
+
+	var cmd *command
+	for i := range commands {
+		if commands[i].name == name {
+			cmd = &commands[i]
+			break
+		}
+	}
+	if cmd == nil {
+		_, _ = fmt.Fprintf(stderr, "svcman: unknown subcommand %q\n\n", name)
+		usage(stderr)
+		return exitUsage
+	}
+
+	fs := flag.NewFlagSet("svcman "+cmd.name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var configPath string
+	if cmd.usesConfig {
+		fs.StringVar(&configPath, "config", defaultConfigPath, "path to the config file")
+	}
+	fs.Usage = func() {
+		_, _ = fmt.Fprintf(fs.Output(), "usage: svcman %s [flags] %s\n\n%s\n", cmd.name, cmd.args, cmd.summary)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitUsage
+	}
+
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	e := env{stdin: stdin, stdout: stdout, stderr: stderr, log: logger}
+	if err := cmd.run(ctx, e, configPath, fs.Args()); err != nil {
+		var ue usageError
+		if errors.As(err, &ue) {
+			_, _ = fmt.Fprintf(stderr, "svcman %s: %v\n", cmd.name, err)
+			fs.Usage()
+			return exitUsage
+		}
+		_, _ = fmt.Fprintf(stderr, "svcman %s: %v\n", cmd.name, err)
+		return exitError
+	}
+	return exitOK
+}
+
+// usageError marks errors caused by wrong command-line arguments.
+type usageError struct{ msg string }
+
+func (u usageError) Error() string { return u.msg }
+
+func usage(w io.Writer) {
+	_, _ = fmt.Fprintf(w, "svcman %s - GitOps sync of podman quadlets\n\nusage: svcman <subcommand> [flags]\n\nsubcommands:\n", version)
+	for _, c := range commands {
+		_, _ = fmt.Fprintf(w, "  %-11s %s\n", c.name, c.summary)
+	}
+	_, _ = fmt.Fprintln(w, "\nrun 'svcman <subcommand> -h' for subcommand flags")
+}
+
+func noArgs(args []string) error {
+	if len(args) > 0 {
+		return usageError{msg: fmt.Sprintf("unexpected arguments: %v", args)}
+	}
+	return nil
+}
+
+func cmdRun(_ context.Context, _ env, _ string, args []string) error {
+	if err := noArgs(args); err != nil {
+		return err
+	}
+	return errNotImplemented
+}
+
+func cmdTrustHost(_ context.Context, _ env, _ string, args []string) error {
+	if err := noArgs(args); err != nil {
+		return err
+	}
+	return errNotImplemented
+}
+
+func cmdValidate(_ context.Context, _ env, _ string, args []string) error {
+	if len(args) != 1 {
+		return usageError{msg: "expected exactly one directory argument"}
+	}
+	return errNotImplemented
+}
+
+func cmdStatus(_ context.Context, _ env, _ string, args []string) error {
+	if err := noArgs(args); err != nil {
+		return err
+	}
+	return errNotImplemented
+}

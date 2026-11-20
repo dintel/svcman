@@ -1,0 +1,5 @@
+/bin/
+/svcman
+*.out
+*.test
+coverage.*
