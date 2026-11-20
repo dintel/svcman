@@ -198,7 +198,7 @@ func TestMakePlan(t *testing.T) {
 			manifest: manifestOf(tree("a.container", ctrA, "b.container", ctrB)),
 			disk:     tree("a.container", ctrA, "b.container", ctrB),
 			state:    PlanState{PendingRestarts: []string{"b.service", "gone.service"}},
-			want:     want{restarts: []string{"b.service"}},
+			want:     want{restarts: []string{"b.service"}, reload: true},
 		},
 		{
 			name: "pending restart of a stopped unit is dropped", old: tree("a.container", ctrA, "b.container", ctrB),

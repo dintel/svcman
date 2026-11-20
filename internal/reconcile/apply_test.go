@@ -1,0 +1,544 @@
+package reconcile
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"testing"
+
+	"github.com/dima/svcman/internal/quadlet"
+	"github.com/dima/svcman/internal/systemd"
+)
+
+const ctrC = "[Container]\nImage=c:1\n"
+
+// testHost simulates a host running reconciles the way the worker does: the last applied
+// tree, pending restarts and failed units stand in for the state file.
+type testHost struct {
+	t        *testing.T
+	target   string
+	manifest string
+	fake     *systemd.Fake
+	mgr      systemd.Manager
+	old      quadlet.Tree
+	pending  []string
+	failed   []string
+	events   *[]string
+}
+
+func newTestHost(t *testing.T) *testHost {
+	t.Helper()
+	dir := t.TempDir()
+	h := &testHost{t: t, target: filepath.Join(dir, "target"), manifest: filepath.Join(dir, ManifestFile),
+		fake: systemd.NewFake(), events: &[]string{}}
+	h.mgr = &recorder{Manager: h.fake, events: h.events}
+	return h
+}
+
+// recorder logs each systemd call into a shared event list.
+type recorder struct {
+	systemd.Manager
+	events *[]string
+}
+
+func (r *recorder) Reload(ctx context.Context) error {
+	*r.events = append(*r.events, "reload")
+	return r.Manager.Reload(ctx)
+}
+
+func (r *recorder) Stop(ctx context.Context, units []string) (map[string]error, error) {
+	*r.events = append(*r.events, "stop")
+	return r.Manager.Stop(ctx, units)
+}
+
+func (r *recorder) StartOrRestart(ctx context.Context, start, restart []string) (map[string]error, error) {
+	*r.events = append(*r.events, "start")
+	return r.Manager.StartOrRestart(ctx, start, restart)
+}
+
+// reconcile plans and applies newTree, updating the simulated state like the worker would.
+func (h *testHost) reconcile(newTree quadlet.Tree, fault func(faultPoint, int) error) (*Plan, Result) {
+	h.t.Helper()
+	m, err := LoadManifest(h.manifest)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	hv, err := CollectHostView(h.target, m, newTree)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	p, err := MakePlan(h.old, newTree, m, hv, PlanState{PendingRestarts: h.pending, FailedUnits: h.failed})
+	if err != nil {
+		return nil, Result{Err: err, ErrKind: KindOf(err)}
+	}
+	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr, fault: fault}
+	res := a.Apply(context.Background(), "sha", p, m, func(r []string) error {
+		*h.events = append(*h.events, "pending")
+		h.pending = slices.Clone(r)
+		return nil
+	})
+	if res.ErrKind == ErrNone {
+		h.old, h.pending, h.failed = newTree, nil, nil
+		for u := range res.UnitErrors {
+			h.failed = append(h.failed, u)
+		}
+		sort.Strings(h.failed)
+	}
+	return p, res
+}
+
+func (h *testHost) mustApply(newTree quadlet.Tree) Result {
+	h.t.Helper()
+	_, res := h.reconcile(newTree, nil)
+	if res.ErrKind != ErrNone {
+		h.t.Fatalf("apply: %v (%s)", res.Err, res.ErrKind)
+	}
+	return res
+}
+
+// assertConverged checks that target_dir and the manifest match tree exactly.
+func (h *testHost) assertConverged(want quadlet.Tree) {
+	h.t.Helper()
+	got := quadlet.Tree{}
+	err := filepath.WalkDir(h.target, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(h.target, p)
+		data, err := os.ReadFile(p) //nolint:gosec // test file
+		got[filepath.ToSlash(rel)] = data
+		return err
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if len(got) != len(want) {
+		h.t.Fatalf("disk has %v, want %v", sortedPaths(got), sortedPaths(want))
+	}
+	for p, data := range want {
+		if string(got[p]) != string(data) {
+			h.t.Fatalf("%s = %q, want %q", p, got[p], data)
+		}
+	}
+	m, err := LoadManifest(h.manifest)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	wm := manifestOf(want)
+	if len(m.Files) != len(wm.Files) {
+		h.t.Fatalf("manifest has %v, want %v", sortedPaths(m.Files), sortedPaths(wm.Files))
+	}
+	for p, e := range wm.Files {
+		if g := m.Files[p]; g.SHA256 != e.SHA256 || !slices.Equal(g.Units, e.Units) {
+			h.t.Fatalf("manifest %s = %+v, want %+v", p, g, e)
+		}
+	}
+}
+
+func (h *testHost) writeDisk(rel, data string) {
+	h.t.Helper()
+	p := filepath.Join(h.target, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func TestApplyCallOrder(t *testing.T) {
+	h := newTestHost(t)
+	h.mustApply(tree("web/a.container", ctrA, "db/b.container", ctrB))
+	*h.events = nil
+	h.fake.Reset()
+
+	next := tree("web/a.container", ctrA2)
+	var diskAtPending, diskAtReload string
+	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr}
+	a.fault = func(fp faultPoint, _ int) error {
+		if fp == faultBeforeReload {
+			diskAtReload = readFile(t, filepath.Join(h.target, "web/a.container"))
+		}
+		return nil
+	}
+	m, _ := LoadManifest(h.manifest)
+	hv, err := CollectHostView(h.target, m, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := MakePlan(h.old, next, m, hv, PlanState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := a.Apply(context.Background(), "abc", p, m, func(r []string) error {
+		*h.events = append(*h.events, "pending")
+		diskAtPending = readFile(t, filepath.Join(h.target, "web/a.container"))
+		if !slices.Equal(r, []string{"a.service"}) {
+			t.Errorf("pending = %v", r)
+		}
+		return nil
+	})
+	if res.ErrKind != ErrNone || res.Err != nil {
+		t.Fatalf("apply: %v", res.Err)
+	}
+	if want := []string{"stop", "pending", "reload", "start"}; !slices.Equal(*h.events, want) {
+		t.Fatalf("events = %v, want %v", *h.events, want)
+	}
+	if diskAtPending != ctrA || diskAtReload != ctrA2 {
+		t.Fatalf("disk at pending %q, at reload %q", diskAtPending, diskAtReload)
+	}
+	calls := h.fake.Calls()
+	if !slices.Equal(calls[0].Units, []string{"b.service"}) || !slices.Equal(calls[2].Restart, []string{"a.service"}) {
+		t.Fatalf("calls = %+v", calls)
+	}
+	if res.SHA != "abc" || !slices.Equal(res.Written, []string{"web/a.container"}) ||
+		!slices.Equal(res.Deleted, []string{"db/b.container"}) || !slices.Equal(res.Stopped, []string{"b.service"}) ||
+		!slices.Equal(res.Restarted, []string{"a.service"}) {
+		t.Fatalf("result = %+v", res)
+	}
+	h.assertConverged(next)
+	if _, err := os.Stat(filepath.Join(h.target, "db")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("empty db dir not removed: %v", err)
+	}
+	if _, err := os.Stat(h.target); err != nil {
+		t.Fatalf("target dir removed: %v", err)
+	}
+}
+
+func TestApplyFirstRunAndModes(t *testing.T) {
+	h := newTestHost(t)
+	res := h.mustApply(tree("web/a.container", ctrA, "README.md", "x"))
+	if !slices.Equal(res.Started, []string{"a.service"}) {
+		t.Fatalf("started = %v", res.Started)
+	}
+	for p, want := range map[string]fs.FileMode{"web/a.container": 0o644, "web": fs.ModeDir | 0o755} {
+		st, err := os.Stat(filepath.Join(h.target, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode() != want {
+			t.Errorf("%s mode = %v, want %v", p, st.Mode(), want)
+		}
+	}
+}
+
+func TestApplyAdopt(t *testing.T) {
+	h := newTestHost(t)
+	h.writeDisk("a.container", ctrA)
+	res := h.mustApply(tree("a.container", ctrA))
+	if !slices.Equal(res.Adopted, []string{"a.container"}) || len(res.Written) != 0 {
+		t.Fatalf("result = %+v", res)
+	}
+	h.assertConverged(tree("a.container", ctrA))
+}
+
+func TestApplyPartialWrite(t *testing.T) {
+	h := newTestHost(t)
+	base := tree("db/b.container", ctrB, "web/a.container", ctrA)
+	h.mustApply(base)
+
+	// an owned file replaced by a non-empty directory can't be overwritten
+	blocker := filepath.Join(h.target, "web", "a.container")
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	h.writeDisk("web/a.container/x", "x")
+	h.fake.Reset()
+
+	next := tree("db/b.container", "[Container]\nImage=b:2\n", "web/a.container", ctrA2)
+	_, res := h.reconcile(next, nil)
+	if res.ErrKind != ErrHost {
+		t.Fatalf("errKind = %s (%v), want host", res.ErrKind, res.Err)
+	}
+	ops := opsOf(h.fake.Calls())
+	if !slices.Equal(ops, []string{systemd.OpReload}) {
+		t.Fatalf("calls = %v, want reload only", ops)
+	}
+	if !slices.Equal(res.Written, []string{"db/b.container"}) {
+		t.Fatalf("written = %v", res.Written)
+	}
+	m, _ := LoadManifest(h.manifest)
+	if m.Files["db/b.container"].SHA256 != Hash(next["db/b.container"]) {
+		t.Fatal("manifest not saved after the successful write")
+	}
+	if !slices.Equal(h.pending, []string{"a.service", "b.service"}) {
+		t.Fatalf("pending = %v", h.pending)
+	}
+
+	if err := os.RemoveAll(blocker); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.Reset()
+	_, res = h.reconcile(next, nil)
+	if res.ErrKind != ErrNone {
+		t.Fatalf("rerun: %v", res.Err)
+	}
+	if !slices.Equal(res.Restarted, []string{"a.service", "b.service"}) {
+		t.Fatalf("restarted = %v", res.Restarted)
+	}
+	h.assertConverged(next)
+}
+
+func TestApplyFaultsConverge(t *testing.T) {
+	base := tree("a.container", ctrA, "b.container", ctrB, "c.container", ctrC)
+	type scenario struct {
+		name     string
+		prepare  func(h *testHost) // runs after base is applied
+		next     quadlet.Tree
+		restarts []string // must be restarted by the time the host converges
+		starts   []string
+	}
+	scenarios := []scenario{
+		{
+			name:     "commit change",
+			next:     tree("a.container", ctrA2, "b.container", ctrB, "d.container", "[Container]\nImage=d:1\n"),
+			restarts: []string{"a.service"}, starts: []string{"d.service"},
+		},
+		{
+			name:     "drift only",
+			prepare:  func(h *testHost) { h.writeDisk("b.container", "[Container]\nImage=evil\n") },
+			next:     base,
+			restarts: []string{"b.service"},
+		},
+	}
+	faults := []struct {
+		name string
+		fp   faultPoint
+		n    int
+	}{
+		{"after write 1", faultAfterWrite, 1},
+		{"after delete", faultAfterDelete, 1},
+		{"before reload", faultBeforeReload, 0},
+		{"before restarts", faultBeforeRestarts, 0},
+	}
+	for _, sc := range scenarios {
+		for _, f := range faults {
+			t.Run(sc.name+"/"+f.name, func(t *testing.T) {
+				h := newTestHost(t)
+				h.mustApply(base)
+				if sc.prepare != nil {
+					sc.prepare(h)
+				}
+				fired := false
+				_, res := h.reconcile(sc.next, func(fp faultPoint, n int) error {
+					if fp == f.fp && n == f.n {
+						fired = true
+						return errors.New("crash")
+					}
+					return nil
+				})
+				if !fired {
+					if res.ErrKind != ErrNone {
+						t.Fatalf("apply without fault: %v", res.Err)
+					}
+					t.Skip("fault point not reached in this scenario")
+				}
+				if res.ErrKind == ErrNone {
+					t.Fatal("errKind none after a fault")
+				}
+
+				h.fake.Reset()
+				_, res = h.reconcile(sc.next, nil)
+				if res.ErrKind != ErrNone {
+					t.Fatalf("rerun: %v", res.Err)
+				}
+				h.assertConverged(sc.next)
+				calls := h.fake.Calls()
+				last := calls[len(calls)-1]
+				if last.Op != systemd.OpStartOrRestart {
+					t.Fatalf("calls = %+v", calls)
+				}
+				for _, u := range sc.restarts {
+					if !slices.Contains(last.Restart, u) {
+						t.Errorf("%s not restarted on rerun: %+v", u, last)
+					}
+				}
+				for _, u := range sc.starts {
+					if !slices.Contains(last.Units, u) && !slices.Contains(last.Restart, u) {
+						t.Errorf("%s not started on rerun: %+v", u, last)
+					}
+				}
+				if ops := opsOf(calls); !slices.Contains(ops, systemd.OpReload) {
+					t.Errorf("no reload before restarting on rerun: %v", ops)
+				}
+				if h.pending != nil {
+					t.Errorf("pending = %v after convergence", h.pending)
+				}
+			})
+		}
+	}
+}
+
+func TestApplySystemdErrors(t *testing.T) {
+	base := tree("a.container", ctrA, "b.container", ctrB)
+	next := tree("a.container", ctrA2)
+	tests := []struct {
+		name     string
+		setup    func(f *systemd.Fake)
+		kind     ErrKind
+		wantOps  []string
+		filesNew bool
+	}{
+		{name: "reload failure", setup: func(f *systemd.Fake) { f.ReloadErr = errors.New("boom") },
+			kind: ErrHost, wantOps: []string{systemd.OpStop, systemd.OpReload}, filesNew: true},
+		{name: "reload cancelled", setup: func(f *systemd.Fake) { f.CancelOn = systemd.OpReload },
+			kind: ErrTransient, wantOps: []string{systemd.OpStop, systemd.OpReload}, filesNew: true},
+		{name: "stop cancelled", setup: func(f *systemd.Fake) { f.CancelOn = systemd.OpStop },
+			kind: ErrTransient, wantOps: []string{systemd.OpStop}, filesNew: false},
+		{name: "restart cancelled", setup: func(f *systemd.Fake) { f.CancelOn = systemd.OpStartOrRestart },
+			kind: ErrTransient, wantOps: []string{systemd.OpStop, systemd.OpReload, systemd.OpStartOrRestart},
+			filesNew: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTestHost(t)
+			h.mustApply(base)
+			h.fake.Reset()
+			tt.setup(h.fake)
+			_, res := h.reconcile(next, nil)
+			if res.ErrKind != tt.kind || res.Err == nil {
+				t.Fatalf("errKind = %s (%v), want %s", res.ErrKind, res.Err, tt.kind)
+			}
+			if ops := opsOf(h.fake.Calls()); !slices.Equal(ops, tt.wantOps) {
+				t.Fatalf("ops = %v, want %v", ops, tt.wantOps)
+			}
+			if got := readFile(t, filepath.Join(h.target, "a.container")); (got == ctrA2) != tt.filesNew {
+				t.Fatalf("a.container = %q", got)
+			}
+
+			// once systemd recovers, the host converges and a is restarted
+			h.fake.ReloadErr, h.fake.CancelOn = nil, ""
+			h.fake.Reset()
+			_, res = h.reconcile(next, nil)
+			if res.ErrKind != ErrNone {
+				t.Fatalf("rerun: %v", res.Err)
+			}
+			if !slices.Contains(res.Restarted, "a.service") {
+				t.Fatalf("restarted = %v", res.Restarted)
+			}
+			h.assertConverged(next)
+		})
+	}
+}
+
+func TestApplyPerUnitFailure(t *testing.T) {
+	h := newTestHost(t)
+	h.fake.UnitErrors["a.service"] = errors.New("start failed")
+	res := h.mustApply(tree("a.container", ctrA, "b.container", ctrB))
+	if res.Err != nil || res.UnitErrors["a.service"] != "start failed" || len(res.UnitErrors) != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	if !slices.Equal(res.Started, []string{"b.service"}) {
+		t.Fatalf("started = %v", res.Started)
+	}
+
+	// the failed unit is retried on the next run
+	delete(h.fake.UnitErrors, "a.service")
+	h.fake.Reset()
+	res = h.mustApply(tree("a.container", ctrA, "b.container", ctrB))
+	if !slices.Equal(res.Started, []string{"a.service"}) || len(res.UnitErrors) != 0 {
+		t.Fatalf("retry result = %+v", res)
+	}
+}
+
+func TestApplyStopFailureContinues(t *testing.T) {
+	h := newTestHost(t)
+	h.mustApply(tree("a.container", ctrA, "b.container", ctrB))
+	h.fake.UnitErrors["b.service"] = errors.New("stop failed")
+	res := h.mustApply(tree("a.container", ctrA))
+	if res.UnitErrors["b.service"] != "stop failed" || len(res.Stopped) != 0 {
+		t.Fatalf("result = %+v", res)
+	}
+	h.assertConverged(tree("a.container", ctrA))
+}
+
+func TestApplySavePendingFailure(t *testing.T) {
+	h := newTestHost(t)
+	p := &Plan{Files: tree("a.container", ctrA), Manifest: manifestOf(tree("a.container", ctrA)),
+		Writes: []string{"a.container"}, Starts: []string{"a.service"}, Reload: true}
+	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr}
+	res := a.Apply(context.Background(), "sha", p, NewManifest(), func([]string) error { return errors.New("disk full") })
+	if res.ErrKind != ErrHost {
+		t.Fatalf("errKind = %s", res.ErrKind)
+	}
+	if _, err := os.Stat(filepath.Join(h.target, "a.container")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("file written after pending save failed")
+	}
+}
+
+func TestCleanupTemp(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]bool{ // path -> survives
+		".a.container" + TempSuffix:  false,
+		"web/.b.volume" + TempSuffix: false,
+		"a.container":                true,
+		"web/b.volume":               true,
+		"notes" + TempSuffix:         true, // not hidden: not ours
+		"web/.keep":                  true,
+	}
+	for p := range files {
+		full := filepath.Join(dir, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := CleanupTemp(dir); err != nil {
+		t.Fatal(err)
+	}
+	for p, survives := range files {
+		_, err := os.Stat(filepath.Join(dir, filepath.FromSlash(p)))
+		if (err == nil) != survives {
+			t.Errorf("%s: exists=%v, want %v", p, err == nil, survives)
+		}
+	}
+	if err := CleanupTemp(filepath.Join(dir, "missing")); err != nil {
+		t.Fatalf("missing dir: %v", err)
+	}
+}
+
+func TestTempNameIsNotQuadlet(t *testing.T) {
+	name := tempName("/etc/containers/systemd/web/a.container")
+	if name != "/etc/containers/systemd/web/.a.container"+TempSuffix {
+		t.Fatalf("tempName = %s", name)
+	}
+	if f := quadlet.Classify(filepath.Base(name)); f.Kind == quadlet.KindQuadlet || f.IsDropIn() {
+		t.Fatalf("temp name %s classifies as quadlet", name)
+	}
+}
+
+func TestKindOf(t *testing.T) {
+	for err, want := range map[error]ErrKind{
+		nil:              ErrNone,
+		&CommitError{}:   ErrCommit,
+		&HostError{}:     ErrHost,
+		context.Canceled: ErrTransient,
+	} {
+		if got := KindOf(err); got != want {
+			t.Errorf("KindOf(%v) = %s, want %s", err, got, want)
+		}
+	}
+}
+
+func opsOf(calls []systemd.Call) []string {
+	ops := make([]string, 0, len(calls))
+	for _, c := range calls {
+		ops = append(ops, c.Op)
+	}
+	return ops
+}
+
+func readFile(t *testing.T, p string) string {
+	t.Helper()
+	data, err := os.ReadFile(p) //nolint:gosec // test file
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return string(data)
+}

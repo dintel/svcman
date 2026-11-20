@@ -188,7 +188,9 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 	p.Stops = sortedKeys(stops)
 	p.Starts = sortedKeys(starts)
 	p.Restarts = sortedKeys(restarts)
-	p.Reload = len(diff) > 0 || len(p.Writes) > 0 || len(p.Deletes) > 0
+	// pending restarts mean an apply was interrupted, possibly after writing files but
+	// before its reload, so reload again before restarting
+	p.Reload = len(diff) > 0 || len(p.Writes) > 0 || len(p.Deletes) > 0 || len(st.PendingRestarts) > 0
 	sortIssues(p.Warnings)
 	return p, nil
 }
