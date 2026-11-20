@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/dima/svcman/internal/state"
 )
 
 func runArgs(t *testing.T, args ...string) (code int, stdout, stderr string) {
@@ -32,7 +35,7 @@ func TestRunDispatch(t *testing.T) {
 		{name: "run stub", args: []string{"run"}, wantCode: exitError, wantStderr: "svcman run: not implemented"},
 		{name: "run with config", args: []string{"run", "-config", "/tmp/x.yaml"}, wantCode: exitError, wantStderr: "not implemented"},
 		{name: "trust-host missing config", args: []string{"trust-host", "-config", "/nonexistent/svcman.yaml"}, wantCode: exitError, wantStderr: "svcman trust-host: read config"},
-		{name: "status stub", args: []string{"status"}, wantCode: exitError, wantStderr: "svcman status: not implemented"},
+		{name: "status missing config", args: []string{"status", "-config", "/nonexistent/svcman.yaml"}, wantCode: exitError, wantStderr: "svcman status: read config"},
 		{name: "validate nonexistent dir", args: []string{"validate", "/nonexistent/svcman-dir"}, wantCode: exitError, wantStderr: "svcman validate:"},
 		{name: "validate missing dir", args: []string{"validate"}, wantCode: exitUsage, wantStderr: "expected exactly one directory argument"},
 		{name: "validate has no config flag", args: []string{"validate", "-config", "x", "dir"}, wantCode: exitUsage, wantStderr: "flag provided but not defined: -config"},
@@ -87,5 +90,35 @@ func TestTrustHostRejectsHTTPS(t *testing.T) {
 	code, _, stderr := runArgs(t, "trust-host", "-config", cfg)
 	if code != exitError || !strings.Contains(stderr, "not an ssh url") {
 		t.Fatalf("code = %d, stderr = %s", code, stderr)
+	}
+}
+
+func TestStatus(t *testing.T) {
+	stateDir := t.TempDir()
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfg, []byte("repo:\n  url: git@example.com:r.git\nstate_dir: "+stateDir+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := runArgs(t, "status", "-config", cfg)
+	if code != exitOK || stdout != "no reconcile has run yet\n" {
+		t.Fatalf("fresh host: code = %d, stdout = %q, stderr = %s", code, stdout, stderr)
+	}
+
+	st := &state.State{LastAppliedSHA: "abc1234", LastAttemptTime: time.Now(), UnitErrors: map[string]string{"a.service": "boom"}}
+	if err := st.Save(state.Path(stateDir)); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runArgs(t, "status", "-config", cfg)
+	if code != exitOK || !strings.Contains(stdout, "last applied:     abc1234") || !strings.Contains(stdout, "a.service: boom") {
+		t.Fatalf("code = %d, stdout = %q, stderr = %s", code, stdout, stderr)
+	}
+
+	if err := os.WriteFile(state.Path(stateDir), []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = runArgs(t, "status", "-config", cfg)
+	if code != exitError || !strings.Contains(stderr, "parse state") {
+		t.Fatalf("corrupt state: code = %d, stderr = %s", code, stderr)
 	}
 }

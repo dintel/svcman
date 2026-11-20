@@ -14,10 +14,12 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/dima/svcman/internal/config"
 	"github.com/dima/svcman/internal/hostkeys"
 	"github.com/dima/svcman/internal/quadlet"
+	"github.com/dima/svcman/internal/state"
 )
 
 // version is set at build time via -ldflags "-X main.version=...".
@@ -208,9 +210,17 @@ func cmdValidate(_ context.Context, e env, _ string, args []string) error {
 	return nil
 }
 
-func cmdStatus(_ context.Context, _ env, _ string, args []string) error {
+func cmdStatus(_ context.Context, e env, configPath string, args []string) error {
 	if err := noArgs(args); err != nil {
 		return err
 	}
-	return errNotImplemented
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	st, err := state.Load(state.Path(cfg.StateDir))
+	if err != nil {
+		return err
+	}
+	return state.Format(e.stdout, st, time.Now())
 }
