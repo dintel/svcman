@@ -1,0 +1,29 @@
+# Example CI workflow for the managed quadlet repo (not for svcman itself).
+# Copy to .github/workflows/validate.yml (GitHub) or .forgejo/workflows/validate.yml
+# (Forgejo) and make the "validate" check required on the protected main branch.
+#
+# It runs the same validation the daemon applies before deploying a commit, so a
+# PR that svcman would reject fails here first. Pin the svcman version to the one
+# running on your hosts.
+name: validate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: install svcman
+        run: go install github.com/dima/svcman/cmd/svcman@latest
+
+      - name: validate quadlets
+        run: svcman validate system/
