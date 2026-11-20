@@ -17,9 +17,12 @@ import (
 	"time"
 
 	"github.com/dima/svcman/internal/config"
+	"github.com/dima/svcman/internal/daemon"
+	"github.com/dima/svcman/internal/gitsync"
 	"github.com/dima/svcman/internal/hostkeys"
 	"github.com/dima/svcman/internal/quadlet"
 	"github.com/dima/svcman/internal/state"
+	"github.com/dima/svcman/internal/systemd"
 )
 
 // version is set at build time via -ldflags "-X main.version=...".
@@ -33,8 +36,6 @@ const (
 	exitError = 1
 	exitUsage = 2
 )
-
-var errNotImplemented = errors.New("not implemented")
 
 // env carries the process-level dependencies of a subcommand.
 type env struct {
@@ -149,11 +150,34 @@ func noArgs(args []string) error {
 	return nil
 }
 
-func cmdRun(_ context.Context, _ env, _ string, args []string) error {
+func cmdRun(ctx context.Context, e env, configPath string, args []string) error {
 	if err := noArgs(args); err != nil {
 		return err
 	}
-	return errNotImplemented
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid config %s:\n%w", configPath, err)
+	}
+	for _, w := range cfg.Warnings() {
+		e.log.Warn("config", "warning", w)
+	}
+	mgr, err := systemd.NewDBus(ctx)
+	if err != nil {
+		return err
+	}
+	e.log.Info("starting", "version", version, "repo", cfg.Repo.URL, "branch", cfg.Repo.Branch,
+		"target_dir", cfg.TargetDir, "poll_interval", cfg.PollInterval, "webhook", cfg.Webhook.Listen)
+	return daemon.Run(ctx, cfg, daemon.Deps{
+		NewSyncer: func(cfg *config.Config) (daemon.Syncer, error) {
+			return gitsync.New(gitsync.Options{Repo: cfg.Repo, StateDir: cfg.StateDir, Logger: e.log})
+		},
+		Systemd: mgr,
+		Version: version,
+		Logger:  e.log,
+	})
 }
 
 func cmdTrustHost(ctx context.Context, e env, configPath string, args []string) error {

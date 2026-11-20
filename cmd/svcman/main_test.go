@@ -32,8 +32,8 @@ func TestRunDispatch(t *testing.T) {
 		{name: "help", args: []string{"help"}, wantCode: exitOK, wantStdout: "subcommands:"},
 		{name: "--help", args: []string{"--help"}, wantCode: exitOK, wantStdout: "trust-host"},
 		{name: "version", args: []string{"version"}, wantCode: exitOK, wantStdout: "svcman dev"},
-		{name: "run stub", args: []string{"run"}, wantCode: exitError, wantStderr: "svcman run: not implemented"},
-		{name: "run with config", args: []string{"run", "-config", "/tmp/x.yaml"}, wantCode: exitError, wantStderr: "not implemented"},
+		{name: "run missing config", args: []string{"run", "-config", "/nonexistent/svcman.yaml"}, wantCode: exitError, wantStderr: "svcman run: read config"},
+		{name: "run extra args", args: []string{"run", "extra"}, wantCode: exitUsage, wantStderr: "unexpected arguments"},
 		{name: "trust-host missing config", args: []string{"trust-host", "-config", "/nonexistent/svcman.yaml"}, wantCode: exitError, wantStderr: "svcman trust-host: read config"},
 		{name: "status missing config", args: []string{"status", "-config", "/nonexistent/svcman.yaml"}, wantCode: exitError, wantStderr: "svcman status: read config"},
 		{name: "validate nonexistent dir", args: []string{"validate", "/nonexistent/svcman-dir"}, wantCode: exitError, wantStderr: "svcman validate:"},
@@ -120,5 +120,17 @@ func TestStatus(t *testing.T) {
 	code, _, stderr = runArgs(t, "status", "-config", cfg)
 	if code != exitError || !strings.Contains(stderr, "parse state") {
 		t.Fatalf("corrupt state: code = %d, stderr = %s", code, stderr)
+	}
+}
+
+func TestRunRejectsInvalidConfig(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfg, []byte("poll_interval: 1s\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runArgs(t, "run", "-config", cfg)
+	if code != exitError || !strings.Contains(stderr, "invalid config") || !strings.Contains(stderr, "repo.url is required") ||
+		!strings.Contains(stderr, "poll_interval 1s is below the minimum") {
+		t.Fatalf("code = %d, stderr = %s", code, stderr)
 	}
 }
