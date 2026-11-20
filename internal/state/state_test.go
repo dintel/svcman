@@ -14,6 +14,7 @@ func sample() *State {
 		LastAppliedSHA:    "abc1234",
 		RejectedSHA:       "def5678",
 		RejectedByVersion: "v1.2.0",
+		RejectedReason:    "bad quadlet",
 		PendingRestarts:   []string{"a.service", "b.service"},
 		UnitErrors:        map[string]string{"z.service": "start failed", "c.service": "timeout"},
 		Warnings:          []string{"app/x.conf: unowned drop-in applies to a.service"},
@@ -116,7 +117,7 @@ func TestFormat(t *testing.T) {
 last attempt:     2026-11-20T10:05:00Z (1m30s ago)
 last success:     2026-11-20T10:00:00Z (6m30s ago)
 last error:       rejected def5678: bad quadlet
-rejected:         def5678 (by svcman v1.2.0)
+rejected:         def5678 (by svcman v1.2.0): bad quadlet
 pending restarts: a.service b.service
 unit errors (2):
   c.service: timeout

@@ -29,6 +29,8 @@ type State struct {
 	RejectedSHA string `json:"rejected_sha,omitempty"`
 	// RejectedByVersion is the svcman version that rejected RejectedSHA.
 	RejectedByVersion string `json:"rejected_by_version,omitempty"`
+	// RejectedReason is why RejectedSHA was rejected.
+	RejectedReason string `json:"rejected_reason,omitempty"`
 	// PendingRestarts were planned by an apply that hasn't completed yet.
 	PendingRestarts []string `json:"pending_restarts,omitempty"`
 	// UnitErrors maps a unit to the error of its last stop, start or restart.
@@ -95,7 +97,11 @@ func Format(w io.Writer, s *State, now time.Time) error {
 		field("last error", s.LastError)
 	}
 	if s.RejectedSHA != "" {
-		field("rejected", fmt.Sprintf("%s (by svcman %s)", s.RejectedSHA, orNone(s.RejectedByVersion)))
+		v := fmt.Sprintf("%s (by svcman %s)", s.RejectedSHA, orNone(s.RejectedByVersion))
+		if s.RejectedReason != "" {
+			v += ": " + s.RejectedReason
+		}
+		field("rejected", v)
 	}
 	if len(s.PendingRestarts) > 0 {
 		field("pending restarts", strings.Join(s.PendingRestarts, " "))
