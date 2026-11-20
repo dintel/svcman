@@ -1,0 +1,508 @@
+package gitsync
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-git/go-billy/v5/osfs"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/cache"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/plumbing/storer"
+	"github.com/go-git/go-git/v5/plumbing/transport/server"
+	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
+	"github.com/go-git/go-git/v5/storage/filesystem"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+
+	"github.com/dima/svcman/internal/config"
+)
+
+const testScheme = "svcmantest"
+
+// entry is a file in a test commit; mode defaults to a regular file.
+type entry struct {
+	data string
+	mode filemode.FileMode
+	hash plumbing.Hash // for submodules
+}
+
+// srcRepo is a source repository on disk, served through the in-process transport.
+type srcRepo struct {
+	t  *testing.T
+	st *filesystem.Storage
+}
+
+func newSrcRepo(t *testing.T) *srcRepo {
+	t.Helper()
+	st := filesystem.NewStorage(osfs.New(t.TempDir()), cache.NewObjectLRUDefault())
+	if err := st.Init(); err != nil {
+		t.Fatal(err)
+	}
+	return &srcRepo{t: t, st: st}
+}
+
+func (r *srcRepo) store(o plumbing.EncodedObject) plumbing.Hash {
+	r.t.Helper()
+	h, err := r.st.SetEncodedObject(o)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return h
+}
+
+func (r *srcRepo) blob(data string) plumbing.Hash {
+	o := r.st.NewEncodedObject()
+	o.SetType(plumbing.BlobObject)
+	w, _ := o.Writer()
+	_, _ = w.Write([]byte(data))
+	_ = w.Close()
+	return r.store(o)
+}
+
+// tree builds nested trees from slash-separated paths.
+func (r *srcRepo) tree(files map[string]entry) plumbing.Hash {
+	r.t.Helper()
+	sub := map[string]map[string]entry{}
+	var entries []object.TreeEntry
+	for p, e := range files {
+		if i := strings.IndexByte(p, '/'); i >= 0 {
+			if sub[p[:i]] == nil {
+				sub[p[:i]] = map[string]entry{}
+			}
+			sub[p[:i]][p[i+1:]] = e
+			continue
+		}
+		mode := e.mode
+		if mode == 0 {
+			mode = filemode.Regular
+		}
+		h := e.hash
+		if mode != filemode.Submodule {
+			h = r.blob(e.data)
+		}
+		entries = append(entries, object.TreeEntry{Name: p, Mode: mode, Hash: h})
+	}
+	for name, files := range sub {
+		entries = append(entries, object.TreeEntry{Name: name, Mode: filemode.Dir, Hash: r.tree(files)})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	o := r.st.NewEncodedObject()
+	if err := (&object.Tree{Entries: entries}).Encode(o); err != nil {
+		r.t.Fatal(err)
+	}
+	return r.store(o)
+}
+
+// commit creates a commit with the given parent (zero hash for none) and points branch at it.
+func (r *srcRepo) commit(branch string, parent plumbing.Hash, files map[string]entry) plumbing.Hash {
+	r.t.Helper()
+	sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(1700000000, 0)}
+	c := &object.Commit{Author: sig, Committer: sig, Message: "c", TreeHash: r.tree(files)}
+	if !parent.IsZero() {
+		c.ParentHashes = []plumbing.Hash{parent}
+	}
+	o := r.st.NewEncodedObject()
+	if err := c.Encode(o); err != nil {
+		r.t.Fatal(err)
+	}
+	h := r.store(o)
+	if err := r.st.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName(branch), h)); err != nil {
+		r.t.Fatal(err)
+	}
+	return h
+}
+
+func files(kv ...string) map[string]entry {
+	m := map[string]entry{}
+	for i := 0; i < len(kv); i += 2 {
+		m[kv[i]] = entry{data: kv[i+1]}
+	}
+	return m
+}
+
+// newSyncer serves repos (keyed by URL) through the in-process transport.
+func newSyncer(t *testing.T, stateDir, url, branch string, repos map[string]*srcRepo) *Syncer {
+	t.Helper()
+	loader := server.MapLoader{}
+	for u, r := range repos {
+		loader[u] = r.st
+	}
+	s, err := New(Options{
+		Repo:      config.Repo{URL: url, Branch: branch},
+		StateDir:  stateDir,
+		Transport: server.NewClient(loader),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func mustSync(t *testing.T, s *Syncer) string {
+	t.Helper()
+	sha, err := s.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	return sha
+}
+
+func assertFiles(t *testing.T, got map[string][]byte, want map[string]string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("files = %v, want %v", keys(got), want)
+	}
+	for k, v := range want {
+		if string(got[k]) != v {
+			t.Errorf("file %s = %q, want %q", k, got[k], v)
+		}
+	}
+}
+
+func keys(m map[string][]byte) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+const urlA = testScheme + "://host/a.git"
+
+func TestSyncCloneAndFetch(t *testing.T) {
+	src := newSrcRepo(t)
+	c1 := src.commit("main", plumbing.ZeroHash, files("system/web.container", "[Container]\n", "README", "x"))
+	state := t.TempDir()
+	s := newSyncer(t, state, urlA, "main", map[string]*srcRepo{urlA: src})
+
+	if sha := mustSync(t, s); sha != c1.String() {
+		t.Fatalf("initial sha = %s, want %s", sha, c1)
+	}
+	if _, err := os.Stat(filepath.Join(state, "repo.git", "HEAD")); err != nil {
+		t.Fatalf("bare clone missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "repo.git", ".git")); err == nil {
+		t.Fatal("clone is not bare")
+	}
+	// up to date
+	if sha := mustSync(t, s); sha != c1.String() {
+		t.Fatalf("up-to-date sha = %s, want %s", sha, c1)
+	}
+
+	c2 := src.commit("main", c1, files("system/web.container", "[Container]\nImage=x\n"))
+	if sha := mustSync(t, s); sha != c2.String() {
+		t.Fatalf("new commit sha = %s, want %s", sha, c2)
+	}
+	got, err := s.Files(c2.String(), "system")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFiles(t, got, map[string]string{"web.container": "[Container]\nImage=x\n"})
+
+	// old commits stay readable
+	got, err = s.Files(c1.String(), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFiles(t, got, map[string]string{"system/web.container": "[Container]\n", "README": "x"})
+
+	// force-push: unrelated history
+	c3 := src.commit("main", plumbing.ZeroHash, files("system/db.container", "[Container]\n"))
+	if sha := mustSync(t, s); sha != c3.String() {
+		t.Fatalf("force-push sha = %s, want %s", sha, c3)
+	}
+
+	// a fresh Syncer on the existing clone (daemon restart) reads files without syncing
+	s2 := newSyncer(t, state, urlA, "main", map[string]*srcRepo{urlA: src})
+	got, err = s2.Files(c3.String(), "system/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFiles(t, got, map[string]string{"db.container": "[Container]\n"})
+}
+
+func TestSyncURLChangeReclones(t *testing.T) {
+	a, b := newSrcRepo(t), newSrcRepo(t)
+	ca := a.commit("main", plumbing.ZeroHash, files("a", "1"))
+	cb := b.commit("main", plumbing.ZeroHash, files("b", "2"))
+	urlB := testScheme + "://host/b.git"
+	repos := map[string]*srcRepo{urlA: a, urlB: b}
+	state := t.TempDir()
+
+	if sha := mustSync(t, newSyncer(t, state, urlA, "main", repos)); sha != ca.String() {
+		t.Fatalf("sha = %s, want %s", sha, ca)
+	}
+	s := newSyncer(t, state, urlB, "main", repos)
+	if sha := mustSync(t, s); sha != cb.String() {
+		t.Fatalf("sha after url change = %s, want %s", sha, cb)
+	}
+	// objects from the old remote are gone
+	if _, err := s.Files(ca.String(), "."); !errors.Is(err, ErrTreeUnavailable) {
+		t.Fatalf("old remote commit: err = %v, want ErrTreeUnavailable", err)
+	}
+}
+
+func TestSyncCorruptCloneReclones(t *testing.T) {
+	src := newSrcRepo(t)
+	c1 := src.commit("main", plumbing.ZeroHash, files("a", "1"))
+	state := t.TempDir()
+	s := newSyncer(t, state, urlA, "main", map[string]*srcRepo{urlA: src})
+	mustSync(t, s)
+
+	// corrupt the clone: the config can't be parsed
+	if err := os.WriteFile(filepath.Join(state, "repo.git", "config"), []byte("[[[garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if sha := mustSync(t, s); sha != c1.String() {
+		t.Fatalf("sha = %s, want %s", sha, c1)
+	}
+}
+
+func TestSyncErrors(t *testing.T) {
+	src := newSrcRepo(t)
+	src.commit("main", plumbing.ZeroHash, files("a", "1"))
+
+	t.Run("missing branch", func(t *testing.T) {
+		s := newSyncer(t, t.TempDir(), urlA, "nope", map[string]*srcRepo{urlA: src})
+		_, err := s.Sync(context.Background())
+		if err == nil || !strings.Contains(err.Error(), `branch "nope" not found`) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("missing repo is not a local error", func(t *testing.T) {
+		s := newSyncer(t, t.TempDir(), testScheme+"://host/missing.git", "main", map[string]*srcRepo{urlA: src})
+		_, err := s.Sync(context.Background())
+		var le *localError
+		if err == nil || errors.As(err, &le) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("missing known_hosts for ssh", func(t *testing.T) {
+		state := t.TempDir()
+		key := filepath.Join(state, "id")
+		if err := os.WriteFile(key, []byte("k"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := New(Options{
+			Repo:     config.Repo{URL: "git@example.com:org/repo.git", Auth: config.Auth{SSHKeyFile: key}},
+			StateDir: state,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Sync(context.Background()); !errors.Is(err, ErrHostKeysNotTrusted) {
+			t.Fatalf("err = %v, want ErrHostKeysNotTrusted", err)
+		}
+		if _, err := os.Stat(filepath.Join(state, "repo.git")); err == nil {
+			t.Fatal("clone created despite auth failure")
+		}
+	})
+	t.Run("cancelled context", func(t *testing.T) {
+		s := newSyncer(t, t.TempDir(), urlA, "main", map[string]*srcRepo{urlA: src})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := s.Sync(ctx); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+}
+
+func TestFilesCommitErrors(t *testing.T) {
+	src := newSrcRepo(t)
+	sub := src.blob("not really a commit")
+	c := src.commit("main", plumbing.ZeroHash, map[string]entry{
+		"system/web.container": {data: "[Container]\n"},
+		"system/link":          {data: "web.container", mode: filemode.Symlink},
+		"system/vendor/lib":    {mode: filemode.Submodule, hash: sub},
+		"other/ok":             {data: "x"},
+		"file":                 {data: "x"},
+	})
+	s := newSyncer(t, t.TempDir(), urlA, "main", map[string]*srcRepo{urlA: src})
+	mustSync(t, s)
+
+	tests := []struct {
+		name, path string
+		want       []Problem
+	}{
+		{"symlink and submodule", "system", []Problem{
+			{"system/link", "symlinks are not supported"},
+			{"system/vendor/lib", "submodules are not supported"},
+		}},
+		{"from root", ".", []Problem{
+			{"system/link", "symlinks are not supported"},
+			{"system/vendor/lib", "submodules are not supported"},
+		}},
+		{"missing path", "nope", []Problem{{"nope", "path not found in commit"}}},
+		{"missing nested path", "system/nope/deeper", []Problem{{"system/nope/deeper", "path not found in commit"}}},
+		{"path is a file", "file", []Problem{{"file", "path is not a directory"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := s.Files(c.String(), tt.path)
+			var ce *CommitError
+			if !errors.As(err, &ce) {
+				t.Fatalf("err = %v, want *CommitError", err)
+			}
+			if len(ce.Problems) != len(tt.want) {
+				t.Fatalf("problems = %v, want %v", ce.Problems, tt.want)
+			}
+			for i := range tt.want {
+				if ce.Problems[i] != tt.want[i] {
+					t.Errorf("problem[%d] = %v, want %v", i, ce.Problems[i], tt.want[i])
+				}
+			}
+		})
+	}
+
+	got, err := s.Files(c.String(), "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFiles(t, got, map[string]string{"ok": "x"})
+}
+
+func TestFilesTreeUnavailable(t *testing.T) {
+	src := newSrcRepo(t)
+	src.commit("main", plumbing.ZeroHash, files("a", "1"))
+	state := t.TempDir()
+
+	// no clone yet
+	s := newSyncer(t, state, urlA, "main", map[string]*srcRepo{urlA: src})
+	if _, err := s.Files(strings.Repeat("a", 40), "."); !errors.Is(err, ErrTreeUnavailable) {
+		t.Fatalf("no clone: err = %v", err)
+	}
+	mustSync(t, s)
+	for _, sha := range []string{strings.Repeat("a", 40), "", "not-a-sha"} {
+		if _, err := s.Files(sha, "."); !errors.Is(err, ErrTreeUnavailable) {
+			t.Errorf("sha %q: err = %v, want ErrTreeUnavailable", sha, err)
+		}
+	}
+}
+
+func TestAuthHTTPS(t *testing.T) {
+	dir := t.TempDir()
+	tok := filepath.Join(dir, "token")
+	if err := os.WriteFile(tok, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(Options{
+		Repo:     config.Repo{URL: "https://example.com/r.git", Auth: config.Auth{TokenFile: tok}},
+		StateDir: dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.auth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Name() != "http-basic-auth" || !strings.Contains(a.String(), config.DefaultTokenUser) {
+		t.Fatalf("auth = %s", a)
+	}
+	if strings.Contains(a.String(), "secret") {
+		t.Fatal("auth String() leaks the token")
+	}
+
+	s.opts.Repo.Auth.TokenFile = filepath.Join(dir, "missing")
+	if _, err := s.auth(); err == nil {
+		t.Fatal("expected error for missing token file")
+	}
+}
+
+func TestAuthSSHBadKey(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "id")
+	if err := os.WriteFile(key, []byte("not a key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "known_hosts"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(Options{
+		Repo:     config.Repo{URL: "ssh://git@example.com:2222/r.git", Auth: config.Auth{SSHKeyFile: key}},
+		StateDir: dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.auth(); err == nil || !strings.Contains(err.Error(), "load ssh key") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// compile-time check that the test storage satisfies the server loader
+var _ storer.Storer = (*filesystem.Storage)(nil)
+
+func TestAuthSSH(t *testing.T) {
+	dir := t.TempDir()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(dir, "id")
+	if err := os.WriteFile(key, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hostPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(hostPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := knownhosts.Line([]string{"[example.com]:2222"}, sshPub) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "known_hosts"), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(Options{
+		Repo:     config.Repo{URL: "ssh://deploy@example.com:2222/r.git", Auth: config.Auth{SSHKeyFile: key}},
+		StateDir: dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.auth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, ok := a.(*gitssh.PublicKeys)
+	if !ok {
+		t.Fatalf("auth type %T", a)
+	}
+	if pk.User != "deploy" {
+		t.Errorf("user = %q, want deploy", pk.User)
+	}
+	if pk.HostKeyCallback == nil {
+		t.Fatal("no host key callback")
+	}
+	if len(pk.HostKeyAlgorithms) != 1 || pk.HostKeyAlgorithms[0] != ssh.KeyAlgoED25519 {
+		t.Errorf("host key algorithms = %v, want [%s]", pk.HostKeyAlgorithms, ssh.KeyAlgoED25519)
+	}
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2222}
+	if err := pk.HostKeyCallback("example.com:2222", addr, sshPub); err != nil {
+		t.Errorf("trusted key rejected: %v", err)
+	}
+	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	other, _ := ssh.NewPublicKey(otherPub)
+	if err := pk.HostKeyCallback("example.com:2222", addr, other); err == nil {
+		t.Error("untrusted key accepted")
+	}
+}
