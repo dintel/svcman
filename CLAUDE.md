@@ -7,10 +7,10 @@ svcman is a Go daemon, run as a root systemd service, that syncs podman quadlet 
 ## Commands
 
 ```sh
-make build                 # CGO_ENABLED=0 static binary → bin/svcman, version from git describe via -X main.version
-make test                  # go test ./...
-make lint                  # golangci-lint run ./...  (default linters, no config file)
-go test -race ./...        # run before committing; the daemon/server/gitsync tests are concurrent
+task build                 # CGO_ENABLED=0 static binary → bin/svcman, version from git describe via -X main.version
+task test                  # go test ./...
+task lint                  # golangci-lint v2 via `go run …@v2.15.0` (default linters, no config file)
+task check                 # vet + race tests + no-os/exec grep + lint — run before committing; this is what CI runs
 go test ./internal/reconcile -run 'TestApplyFaultsConverge/commit_change/after_write_1' -v   # single test / subtest
 go test ./internal/quadlet -run TestUnitNamesMatchQuadlet -v   # unit names vs podman's generator (skips without quadlet 5.8+)
 ```
@@ -72,6 +72,6 @@ Packages, in dependency order:
 
 ## Packaging
 
-Releases: pushing a `v*` tag runs `.github/workflows/release.yml` (tests, `make package` for amd64/arm64, `gh release create` with the archives, `dist/install.sh` and `SHA256SUMS`). `.github/workflows/ci.yml` runs vet, `go test -race`, the os/exec grep, build and golangci-lint v1.64.8 on PRs and `main`. The module path is `github.com/dintel/svcman` (must match the GitHub repo for `go install` in `dist/validate.yml`).
+Go 1.27; builds and CI go through `Taskfile.yml` (go-task, no Makefile). golangci-lint is run with `go run` at a pinned v2 version so it is always built with the module's Go version (prebuilt binaries refuse modules newer than their own Go). Code uses `errors.AsType` rather than `errors.As`; keep `go fix ./...` clean. Releases: pushing a `v*` tag runs `.github/workflows/release.yml` (`task test:race`, `task package` for amd64/arm64, `gh release create` with the archives, `dist/install.sh` and `SHA256SUMS`). `.github/workflows/ci.yml` runs `task check` and `task build` on PRs and `main`. The module path is `github.com/dintel/svcman` (must match the GitHub repo for `go install` in `dist/validate.yml`).
 
 `dist/svcman.service` (Type=notify, `ProtectSystem=strict`, `ProtectHome=yes`; `StateDirectory=svcman` (`StateDirectoryMode=0700`) and `ConfigurationDirectory=containers/systemd` (0755) make those dirs writable), `dist/config.example.yaml` (loaded and validated by `internal/config/example_test.go` — keep them in sync), `dist/validate.yml` (CI example for the managed repo). Changing `target_dir`/`state_dir` defaults requires matching unit-file changes.

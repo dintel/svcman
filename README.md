@@ -96,10 +96,10 @@ sh install.sh           # or: sh install.sh v0.1.0
 
 ### From source
 
-1. Build and install the binary:
+1. Build and install the binary (needs Go 1.27 and [Task](https://taskfile.dev)):
 
    ```sh
-   make build
+   task build
    install -m 0755 bin/svcman /usr/local/bin/svcman
    ```
 
@@ -239,13 +239,16 @@ A valid signature returns 202 and triggers a sync; a bad or missing one returns 
 
 ## Development
 
+Requires Go 1.27 and [Task](https://taskfile.dev). Run `task` to list all tasks.
+
 ```sh
-make test    # go test ./... (no git binary, root or systemd needed)
+task test    # go test ./... (no git binary, root or systemd needed)
              # TestUnitNamesMatchQuadlet also checks unit names against podman's
              # generator (quadlet -dryrun) when quadlet 5.8+ is installed
-make lint    # golangci-lint
-make build   # static binary in bin/svcman, version from git describe
-make package GOARCH=arm64   # release archive in build/
+task check   # vet, race tests, the no-os/exec rule and lint: what CI runs
+task lint    # golangci-lint v2, run via `go run` (no separate install)
+task build   # static binary in bin/svcman, version from git describe
+task package GOARCH=arm64   # release archive in build/
 ```
 
 To release, push a tag: `git tag -s v0.1.0 && git push origin v0.1.0`. The `release` workflow runs the tests, builds both archives and publishes them with `install.sh` and `SHA256SUMS`.

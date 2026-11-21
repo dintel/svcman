@@ -18,21 +18,13 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: vet
-        run: go vet ./...
+      - uses: arduino/setup-task@v2
+        with:
+          version: 3.x
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: test
-        run: go test -race ./...
-
-      - name: no os/exec outside the opt-in quadlet test
-        run: |
-          hits=$(grep -rln '"os/exec"' --include='*.go' . | grep -v '^./internal/quadlet/quadlet_dryrun_test.go$' || true)
-          if [ -n "$hits" ]; then echo "os/exec imported in: $hits"; exit 1; fi
+      - name: check (vet, race tests, no os/exec, lint)
+        run: task check
 
       - name: build
-        run: make build
-
-      - uses: golangci/golangci-lint-action@v6
-        with:
-          version: v1.64.8
-          install-mode: goinstall   # prebuilt v1 binaries are built with go1.24 and refuse go 1.26 modules
+        run: task build
