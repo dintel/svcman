@@ -257,7 +257,7 @@ task test    # go test ./... (no git binary, root or systemd needed)
              # TestUnitNamesMatchQuadlet also checks unit names against podman's
              # generator (quadlet -dryrun) when quadlet 5.8+ is installed
 task check   # vet, race tests, the no-os/exec rule and lint: what CI runs
-task lint    # golangci-lint v2, run via `go run` (no separate install)
+task lint    # installed golangci-lint v2 (must be built with Go 1.27+)
 task build   # static binary in bin/svcman, version from git describe
 task package GOARCH=arm64   # release archive in build/
 ```
