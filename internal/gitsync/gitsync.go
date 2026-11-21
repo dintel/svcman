@@ -11,7 +11,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +25,8 @@ import (
 	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
 
 	"github.com/dima/svcman/internal/config"
+	"github.com/dima/svcman/internal/hostkeys"
+	"github.com/dima/svcman/internal/quadlet"
 )
 
 // DefaultTimeout bounds a single Sync call.
@@ -34,7 +35,6 @@ const DefaultTimeout = 2 * time.Minute
 const (
 	remoteName     = "origin"
 	repoDirName    = "repo.git"
-	knownHosts     = "known_hosts"
 	defaultSSHUser = "git"
 )
 
@@ -55,22 +55,16 @@ func readError(what string, err error) error {
 	return fmt.Errorf("read %s: %w", what, err)
 }
 
-// Problem is one reason a commit can't be applied.
-type Problem struct {
-	Path string
-	Msg  string
-}
-
 // CommitError means the commit itself is unusable (missing path, symlinks, submodules).
-// The worker rejects such a commit instead of retrying it.
+// The worker rejects such a commit instead of retrying it. Issues carry no line numbers.
 type CommitError struct {
-	Problems []Problem
+	Issues []quadlet.Issue
 }
 
 func (e *CommitError) Error() string {
-	msgs := make([]string, 0, len(e.Problems))
-	for _, p := range e.Problems {
-		msgs = append(msgs, p.Path+": "+p.Msg)
+	msgs := make([]string, 0, len(e.Issues))
+	for _, i := range e.Issues {
+		msgs = append(msgs, i.String())
 	}
 	return "invalid commit: " + strings.Join(msgs, "; ")
 }
@@ -252,16 +246,16 @@ func (s *Syncer) auth() (transport.AuthMethod, error) {
 	a := s.opts.Repo.Auth
 	switch config.ClassifyURL(s.opts.Repo.URL) {
 	case config.URLSSH:
-		khPath := filepath.Join(s.opts.StateDir, knownHosts)
+		khPath := hostkeys.KnownHostsPath(s.opts.StateDir)
 		if _, err := os.Stat(khPath); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, ErrHostKeysNotTrusted
 			}
 			return nil, fmt.Errorf("known_hosts: %w", err)
 		}
-		ep, err := transport.NewEndpoint(s.opts.Repo.URL)
+		ep, err := hostkeys.ParseURL(s.opts.Repo.URL)
 		if err != nil {
-			return nil, fmt.Errorf("parse repo url: %w", err)
+			return nil, err
 		}
 		user := ep.User
 		if user == "" {
@@ -275,14 +269,9 @@ func (s *Syncer) auth() (transport.AuthMethod, error) {
 		if err != nil {
 			return nil, fmt.Errorf("load known_hosts: %w", err)
 		}
-		port := ep.Port
-		if port == 0 {
-			port = 22
-		}
 		keys.HostKeyCallback = db.HostKeyCallback()
-		// ep.Host keeps the brackets of an IPv6 literal ("[::1]"), so plain concatenation
-		// gives the known_hosts form; net.JoinHostPort would bracket it twice
-		keys.HostKeyAlgorithms = db.HostKeyAlgorithms(ep.Host + ":" + strconv.Itoa(port))
+		// the same host:port trust-host recorded the keys under
+		keys.HostKeyAlgorithms = db.HostKeyAlgorithms(ep.Address())
 		return keys, nil
 	case config.URLHTTPS:
 		tok, err := os.ReadFile(a.TokenFile)
@@ -330,11 +319,11 @@ func (s *Syncer) Files(sha, dir string) (map[string][]byte, error) {
 		entry, err := tree.FindEntry(dir)
 		switch {
 		case errors.Is(err, object.ErrEntryNotFound), errors.Is(err, object.ErrDirectoryNotFound):
-			return nil, &CommitError{Problems: []Problem{{Path: dir, Msg: "path not found in commit"}}}
+			return nil, &CommitError{Issues: []quadlet.Issue{{File: dir, Msg: "path not found in commit"}}}
 		case err != nil:
 			return nil, readError(dir, err)
 		case entry.Mode != filemode.Dir:
-			return nil, &CommitError{Problems: []Problem{{Path: dir, Msg: "path is not a directory"}}}
+			return nil, &CommitError{Issues: []quadlet.Issue{{File: dir, Msg: "path is not a directory"}}}
 		}
 		if tree, err = repo.TreeObject(entry.Hash); err != nil {
 			return nil, readError(dir, err)
@@ -346,29 +335,16 @@ func (s *Syncer) Files(sha, dir string) (map[string][]byte, error) {
 		return nil, err
 	}
 	if len(w.problems) > 0 {
-		return nil, &CommitError{Problems: w.problems}
+		return nil, &CommitError{Issues: w.problems}
 	}
 	return w.files, nil
-}
-
-// badName returns why a tree entry name can't be mirrored to disk, or "" if it can. git
-// itself never creates such names, but a crafted tree object can hold them, and they
-// would let a path escape the target dir.
-func badName(name string) string {
-	switch {
-	case name == "", name == ".", name == "..", strings.EqualFold(name, ".git"):
-		return fmt.Sprintf("invalid file name %q", name)
-	case strings.ContainsAny(name, "/\\\x00"):
-		return fmt.Sprintf("file name %q contains a path separator or NUL", name)
-	}
-	return ""
 }
 
 type walker struct {
 	repo     *git.Repository
 	base     string
 	files    map[string][]byte
-	problems []Problem
+	problems []quadlet.Issue
 }
 
 func (w *walker) fullPath(rel string) string {
@@ -384,13 +360,13 @@ func (w *walker) walk(tree *object.Tree, prefix string) error {
 		if prefix != "" {
 			rel = prefix + "/" + e.Name
 		}
-		if msg := badName(e.Name); msg != "" {
+		if msg := quadlet.CheckName(e.Name); msg != "" {
 			// the name itself is unsafe, so report the directory holding it
 			at := w.base
 			if prefix != "" {
 				at = w.fullPath(prefix)
 			}
-			w.problems = append(w.problems, Problem{Path: at, Msg: msg})
+			w.problems = append(w.problems, quadlet.Issue{File: at, Msg: msg})
 			continue
 		}
 		switch e.Mode {
@@ -403,9 +379,9 @@ func (w *walker) walk(tree *object.Tree, prefix string) error {
 				return err
 			}
 		case filemode.Symlink:
-			w.problems = append(w.problems, Problem{Path: w.fullPath(rel), Msg: "symlinks are not supported"})
+			w.problems = append(w.problems, quadlet.Issue{File: w.fullPath(rel), Msg: "symlinks are not supported"})
 		case filemode.Submodule:
-			w.problems = append(w.problems, Problem{Path: w.fullPath(rel), Msg: "submodules are not supported"})
+			w.problems = append(w.problems, quadlet.Issue{File: w.fullPath(rel), Msg: "submodules are not supported"})
 		case filemode.Regular, filemode.Executable, filemode.Deprecated:
 			data, err := w.readBlob(e.Hash)
 			if err != nil {
@@ -413,7 +389,7 @@ func (w *walker) walk(tree *object.Tree, prefix string) error {
 			}
 			w.files[rel] = data
 		default:
-			w.problems = append(w.problems, Problem{Path: w.fullPath(rel), Msg: "unsupported file mode " + e.Mode.String()})
+			w.problems = append(w.problems, quadlet.Issue{File: w.fullPath(rel), Msg: "unsupported file mode " + e.Mode.String()})
 		}
 	}
 	return nil

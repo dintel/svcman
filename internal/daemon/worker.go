@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -111,7 +110,7 @@ func New(opts Options) (*Worker, error) {
 		opts:         opts,
 		log:          opts.Logger,
 		statePath:    statePath,
-		manifestPath: filepath.Join(opts.StateDir, reconcile.ManifestFile),
+		manifestPath: reconcile.ManifestPath(opts.StateDir),
 		st:           st,
 		trigger:      make(chan struct{}, 1),
 	}
@@ -192,10 +191,9 @@ func (w *Worker) reconcile(ctx context.Context) {
 		w.fail(err, driftOnly)
 		return
 	}
-	files, err := w.opts.Syncer.Files(target, w.opts.RepoPath)
+	files, err := w.files(target)
 	if err != nil {
-		var ce *gitsync.CommitError
-		if errors.As(err, &ce) && !driftOnly {
+		if reconcile.KindOf(err) == reconcile.KindCommit && !driftOnly {
 			w.reject(head, err)
 			return
 		}
@@ -204,9 +202,9 @@ func (w *Worker) reconcile(ctx context.Context) {
 	}
 
 	w.setStatus("applying " + short(target))
-	p, m, err := w.plan(old, quadlet.Tree(files), st.PlanState())
+	p, m, err := w.plan(old, files, st.PlanState())
 	if err != nil {
-		if reconcile.KindOf(err) == reconcile.ErrCommit && !driftOnly {
+		if reconcile.KindOf(err) == reconcile.KindCommit && !driftOnly {
 			w.reject(head, err)
 			return
 		}
@@ -215,17 +213,19 @@ func (w *Worker) reconcile(ctx context.Context) {
 	}
 
 	res := w.apply(ctx, p, m, w.savePending)
-	if res.ErrKind != reconcile.ErrNone {
+	if res.Err != nil {
 		w.fail(res.Err, driftOnly)
 		return
 	}
+	w.recordSuccess(ctx, target, head, res, driftOnly)
+}
 
+// recordSuccess records a completed apply of target in the state, logs it and sets STATUS.
+func (w *Worker) recordSuccess(ctx context.Context, target, head string, res reconcile.Result, driftOnly bool) {
+	st := w.st
 	st.LastAppliedSHA = target
 	st.PendingRestarts = nil
-	st.UnitErrors = nil
-	if len(res.UnitErrors) > 0 {
-		st.UnitErrors = res.UnitErrors
-	}
+	st.UnitErrors = res.UnitErrors // nil when no unit failed
 	st.Warnings = nil
 	for _, wr := range res.Warnings {
 		st.Warnings = append(st.Warnings, wr.String())
@@ -254,6 +254,20 @@ func (w *Worker) reconcile(ctx context.Context) {
 	w.setStatus(msg)
 }
 
+// files reads the managed tree of commit sha. An unusable commit is returned as a
+// *reconcile.CommitError, so the worker has one rejection type to check.
+func (w *Worker) files(sha string) (quadlet.Tree, error) {
+	files, err := w.opts.Syncer.Files(sha, w.opts.RepoPath)
+	if err != nil {
+		var ce *gitsync.CommitError
+		if errors.As(err, &ce) {
+			return nil, &reconcile.CommitError{Issues: ce.Issues}
+		}
+		return nil, err
+	}
+	return quadlet.Tree(files), nil
+}
+
 // oldTree returns the last applied tree, or nil when it's unknown: nothing was applied
 // yet, or its commit is gone or no longer valid (e.g. repo.path changed). Other read
 // errors fail the run rather than treat every managed unit as changed.
@@ -262,12 +276,11 @@ func (w *Worker) oldTree() (quadlet.Tree, error) {
 	if sha == "" {
 		return nil, nil
 	}
-	files, err := w.opts.Syncer.Files(sha, w.opts.RepoPath)
-	var ce *gitsync.CommitError
+	files, err := w.files(sha)
 	switch {
 	case err == nil:
-		return quadlet.Tree(files), nil
-	case errors.Is(err, gitsync.ErrTreeUnavailable), errors.As(err, &ce):
+		return files, nil
+	case errors.Is(err, gitsync.ErrTreeUnavailable), reconcile.KindOf(err) == reconcile.KindCommit:
 		w.log.Warn("last applied tree unavailable, treating it as unknown", "sha", sha, "err", err)
 		return nil, nil
 	default:

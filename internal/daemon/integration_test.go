@@ -385,7 +385,7 @@ func TestIntegrationScriptedHistory(t *testing.T) {
 		t.Errorf("G: state = %+v", st)
 	}
 	e.assertTarget("G", filesG)
-	m, err := reconcile.LoadManifest(filepath.Join(e.stateDir, reconcile.ManifestFile))
+	m, err := reconcile.LoadManifest(reconcile.ManifestPath(e.stateDir))
 	if err != nil {
 		t.Fatal(err)
 	}

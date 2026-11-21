@@ -5,12 +5,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // ReadDir loads every regular file under dir into a Tree keyed by slash-separated relative
 // paths, the same shape the daemon builds from a git commit. Symlinks and other non-regular
-// files are reported as issues (the daemon rejects them too) and left out of the tree. A
-// ".git" directory at the root is skipped, so the repo root can be validated directly.
+// files, and names CheckName refuses, are reported as issues (the daemon rejects them too)
+// and left out of the tree. A ".git" directory at the root is skipped, so the repo root can
+// be validated directly.
 // The returned error is for I/O failures, including a missing or non-directory dir.
 func ReadDir(dir string) (Tree, []Issue, error) {
 	st, err := os.Stat(dir)
@@ -35,11 +37,18 @@ func ReadDir(dir string) (Tree, []Issue, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		switch {
-		case d.IsDir():
-			if rel == ".git" {
+		if d.IsDir() && rel == ".git" {
+			return filepath.SkipDir
+		}
+		if msg := CheckName(d.Name()); msg != "" {
+			issues = append(issues, Issue{File: rel, Msg: msg})
+			if d.IsDir() {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		switch {
+		case d.IsDir():
 			return nil
 		case d.Type()&fs.ModeSymlink != 0:
 			issues = append(issues, Issue{File: rel, Msg: "symlinks are not supported"})
@@ -60,4 +69,18 @@ func ReadDir(dir string) (Tree, []Issue, error) {
 	}
 	SortIssues(issues)
 	return tree, issues, nil
+}
+
+// CheckName returns why a file or directory name can't be mirrored to target_dir, or ""
+// if it can. git itself never creates such names in a commit, but a crafted tree object can
+// hold them and they would let a path escape the target dir; a working tree can hold a
+// nested ".git".
+func CheckName(name string) string {
+	switch {
+	case name == "", name == ".", name == "..", strings.EqualFold(name, ".git"):
+		return fmt.Sprintf("invalid file name %q", name)
+	case strings.ContainsAny(name, "/\\\x00"):
+		return fmt.Sprintf("file name %q contains a path separator or NUL", name)
+	}
+	return ""
 }

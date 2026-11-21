@@ -311,6 +311,17 @@ func TestIssueString(t *testing.T) {
 	}
 }
 
+func TestCheckName(t *testing.T) {
+	for name, bad := range map[string]bool{
+		"a.container": false, ".svcman-allow-empty": false, ".gitignore": false,
+		"": true, ".": true, "..": true, ".git": true, ".GIT": true, "a/b": true, "a\\b": true, "a\x00b": true,
+	} {
+		if got := CheckName(name) != ""; got != bad {
+			t.Errorf("CheckName(%q) bad = %v, want %v", name, got, bad)
+		}
+	}
+}
+
 func TestReadDir(t *testing.T) {
 	dir := t.TempDir()
 	mustWrite := func(rel, c string) {
@@ -325,7 +336,8 @@ func TestReadDir(t *testing.T) {
 	mustWrite("web/nginx.container", ctr)
 	mustWrite("web/conf/a.conf", "x")
 	mustWrite(".git/HEAD", "ref")
-	mustWrite("sub/.git/keep", "kept") // only the root .git is skipped
+	mustWrite("sub/.git/keep", "kept")     // only the root .git is skipped; a nested one is an issue
+	mustWrite("web/back\\slash.conf", "y") // a name the daemon rejects too
 	if err := os.Symlink("web", filepath.Join(dir, "lnk")); err != nil {
 		t.Fatal(err)
 	}
@@ -334,11 +346,14 @@ func TestReadDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Tree{"web/nginx.container": []byte(ctr), "web/conf/a.conf": []byte("x"), "sub/.git/keep": []byte("kept")}
+	want := Tree{"web/nginx.container": []byte(ctr), "web/conf/a.conf": []byte("x")}
 	if !reflect.DeepEqual(tree, want) {
 		t.Errorf("tree = %v, want %v", tree, want)
 	}
-	if len(issues) != 1 || issues[0].File != "lnk" || !strings.Contains(issues[0].Msg, "symlink") {
+	if len(issues) != 3 ||
+		issues[0].File != "lnk" || !strings.Contains(issues[0].Msg, "symlink") ||
+		issues[1].File != "sub/.git" || !strings.Contains(issues[1].Msg, "invalid file name") ||
+		issues[2].File != "web/back\\slash.conf" || !strings.Contains(issues[2].Msg, "path separator") {
 		t.Errorf("issues = %v", issues)
 	}
 

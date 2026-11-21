@@ -74,7 +74,7 @@ func (h *testHost) reconcile(newTree quadlet.Tree, fault func(faultPoint, int) e
 	}
 	p, err := MakePlan(h.old, newTree, m, hv, PlanState{PendingRestarts: h.pending, FailedUnits: h.failed})
 	if err != nil {
-		return nil, Result{Err: err, ErrKind: KindOf(err)}
+		return nil, Result{Err: err}
 	}
 	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr, fault: fault}
 	res := a.Apply(context.Background(), p, m, func(r []string) error {
@@ -82,7 +82,7 @@ func (h *testHost) reconcile(newTree quadlet.Tree, fault func(faultPoint, int) e
 		h.pending = slices.Clone(r)
 		return nil
 	})
-	if res.ErrKind == ErrNone {
+	if KindOf(res.Err) == KindNone {
 		h.old, h.pending, h.failed = newTree, nil, nil
 		for u := range res.UnitErrors {
 			h.failed = append(h.failed, u)
@@ -95,8 +95,8 @@ func (h *testHost) reconcile(newTree quadlet.Tree, fault func(faultPoint, int) e
 func (h *testHost) mustApply(newTree quadlet.Tree) Result {
 	h.t.Helper()
 	_, res := h.reconcile(newTree, nil)
-	if res.ErrKind != ErrNone {
-		h.t.Fatalf("apply: %v (%s)", res.Err, res.ErrKind)
+	if KindOf(res.Err) != KindNone {
+		h.t.Fatalf("apply: %v (%s)", res.Err, KindOf(res.Err))
 	}
 	return res
 }
@@ -183,7 +183,7 @@ func TestApplyCallOrder(t *testing.T) {
 		}
 		return nil
 	})
-	if res.ErrKind != ErrNone || res.Err != nil {
+	if KindOf(res.Err) != KindNone || res.Err != nil {
 		t.Fatalf("apply: %v", res.Err)
 	}
 	if want := []string{"stop", "pending", "reload", "start"}; !slices.Equal(*h.events, want) {
@@ -252,8 +252,8 @@ func TestApplyPartialWrite(t *testing.T) {
 
 	next := tree("db/b.container", "[Container]\nImage=b:2\n", "web/a.container", ctrA2)
 	_, res := h.reconcile(next, nil)
-	if res.ErrKind != ErrHost {
-		t.Fatalf("errKind = %s (%v), want host", res.ErrKind, res.Err)
+	if KindOf(res.Err) != KindHost {
+		t.Fatalf("errKind = %s (%v), want host", KindOf(res.Err), res.Err)
 	}
 	ops := opsOf(h.fake.Calls())
 	if !slices.Equal(ops, []string{systemd.OpReload}) {
@@ -275,7 +275,7 @@ func TestApplyPartialWrite(t *testing.T) {
 	}
 	h.fake.Reset()
 	_, res = h.reconcile(next, nil)
-	if res.ErrKind != ErrNone {
+	if KindOf(res.Err) != KindNone {
 		t.Fatalf("rerun: %v", res.Err)
 	}
 	if !slices.Equal(res.Restarted, []string{"a.service", "b.service"}) {
@@ -340,18 +340,18 @@ func TestApplyFaultsConverge(t *testing.T) {
 					return nil
 				})
 				if !fired {
-					if res.ErrKind != ErrNone {
+					if KindOf(res.Err) != KindNone {
 						t.Fatalf("apply without fault: %v", res.Err)
 					}
 					t.Skip("fault point not reached in this scenario")
 				}
-				if res.ErrKind == ErrNone {
+				if KindOf(res.Err) == KindNone {
 					t.Fatal("errKind none after a fault")
 				}
 
 				h.fake.Reset()
 				_, res = h.reconcile(sc.next, nil)
-				if res.ErrKind != ErrNone {
+				if KindOf(res.Err) != KindNone {
 					t.Fatalf("rerun: %v", res.Err)
 				}
 				h.assertConverged(sc.next)
@@ -387,18 +387,18 @@ func TestApplySystemdErrors(t *testing.T) {
 	tests := []struct {
 		name     string
 		setup    func(f *systemd.Fake)
-		kind     ErrKind
+		kind     Kind
 		wantOps  []string
 		filesNew bool
 	}{
 		{name: "reload failure", setup: func(f *systemd.Fake) { f.ReloadErr = errors.New("boom") },
-			kind: ErrHost, wantOps: []string{systemd.OpStop, systemd.OpReload}, filesNew: true},
+			kind: KindHost, wantOps: []string{systemd.OpStop, systemd.OpReload}, filesNew: true},
 		{name: "reload cancelled", setup: func(f *systemd.Fake) { f.CancelOn = systemd.OpReload },
-			kind: ErrTransient, wantOps: []string{systemd.OpStop, systemd.OpReload}, filesNew: true},
+			kind: KindTransient, wantOps: []string{systemd.OpStop, systemd.OpReload}, filesNew: true},
 		{name: "stop cancelled", setup: func(f *systemd.Fake) { f.CancelOn = systemd.OpStop },
-			kind: ErrTransient, wantOps: []string{systemd.OpStop}, filesNew: false},
+			kind: KindTransient, wantOps: []string{systemd.OpStop}, filesNew: false},
 		{name: "restart cancelled", setup: func(f *systemd.Fake) { f.CancelOn = systemd.OpStartOrRestart },
-			kind: ErrTransient, wantOps: []string{systemd.OpStop, systemd.OpReload, systemd.OpStartOrRestart},
+			kind: KindTransient, wantOps: []string{systemd.OpStop, systemd.OpReload, systemd.OpStartOrRestart},
 			filesNew: true},
 	}
 	for _, tt := range tests {
@@ -408,8 +408,8 @@ func TestApplySystemdErrors(t *testing.T) {
 			h.fake.Reset()
 			tt.setup(h.fake)
 			_, res := h.reconcile(next, nil)
-			if res.ErrKind != tt.kind || res.Err == nil {
-				t.Fatalf("errKind = %s (%v), want %s", res.ErrKind, res.Err, tt.kind)
+			if KindOf(res.Err) != tt.kind || res.Err == nil {
+				t.Fatalf("errKind = %s (%v), want %s", KindOf(res.Err), res.Err, tt.kind)
 			}
 			if ops := opsOf(h.fake.Calls()); !slices.Equal(ops, tt.wantOps) {
 				t.Fatalf("ops = %v, want %v", ops, tt.wantOps)
@@ -422,7 +422,7 @@ func TestApplySystemdErrors(t *testing.T) {
 			h.fake.ReloadErr, h.fake.CancelOn = nil, ""
 			h.fake.Reset()
 			_, res = h.reconcile(next, nil)
-			if res.ErrKind != ErrNone {
+			if KindOf(res.Err) != KindNone {
 				t.Fatalf("rerun: %v", res.Err)
 			}
 			if !slices.Contains(res.Restarted, "a.service") {
@@ -463,8 +463,8 @@ func TestApplyStopFailureBlocks(t *testing.T) {
 	// a unit that won't stop keeps its file: deleting it would orphan the running service
 	next := tree("a.container", ctrA2)
 	_, res := h.reconcile(next, nil)
-	if res.ErrKind != ErrHost || !strings.Contains(res.Err.Error(), "stop b.service: stop failed") {
-		t.Fatalf("errKind = %s (%v), want a host error naming b.service", res.ErrKind, res.Err)
+	if KindOf(res.Err) != KindHost || !strings.Contains(res.Err.Error(), "stop b.service: stop failed") {
+		t.Fatalf("errKind = %s (%v), want a host error naming b.service", KindOf(res.Err), res.Err)
 	}
 	if ops := opsOf(h.fake.Calls()); !slices.Equal(ops, []string{systemd.OpStop}) {
 		t.Fatalf("ops = %v, want stop only", ops)
@@ -475,7 +475,7 @@ func TestApplyStopFailureBlocks(t *testing.T) {
 	delete(h.fake.UnitErrors, "b.service")
 	h.fake.Reset()
 	_, res = h.reconcile(next, nil)
-	if res.ErrKind != ErrNone {
+	if KindOf(res.Err) != KindNone {
 		t.Fatalf("rerun: %v", res.Err)
 	}
 	calls := h.fake.Calls()
@@ -500,7 +500,7 @@ func TestApplyNothingToDo(t *testing.T) {
 	h.fake.Reset()
 
 	_, res := h.reconcile(base, nil)
-	if res.ErrKind != ErrNone {
+	if KindOf(res.Err) != KindNone {
 		t.Fatalf("apply: %v", res.Err)
 	}
 	if len(*h.events) != 0 {
@@ -519,7 +519,7 @@ func TestApplyNothingToDo(t *testing.T) {
 	m.Files["a.container"] = FileEntry{SHA256: Hash([]byte(ctrA)), Units: []string{"old.service"}}
 	p := &Plan{Files: base, Manifest: manifestOf(base)}
 	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr}
-	if res := a.Apply(context.Background(), p, m, func([]string) error { return nil }); res.ErrKind != ErrNone {
+	if res := a.Apply(context.Background(), p, m, func([]string) error { return nil }); KindOf(res.Err) != KindNone {
 		t.Fatalf("apply: %v", res.Err)
 	}
 	h.assertConverged(base)
@@ -547,8 +547,8 @@ func TestApplySavePendingFailure(t *testing.T) {
 		Writes: []string{"a.container"}, Starts: []string{"a.service"}, Reload: true}
 	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr}
 	res := a.Apply(context.Background(), p, NewManifest(), func([]string) error { return errors.New("disk full") })
-	if res.ErrKind != ErrHost {
-		t.Fatalf("errKind = %s", res.ErrKind)
+	if KindOf(res.Err) != KindHost {
+		t.Fatalf("errKind = %s", KindOf(res.Err))
 	}
 	if _, err := os.Stat(filepath.Join(h.target, "a.container")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal("file written after pending save failed")
@@ -599,11 +599,11 @@ func TestTempNameIsNotQuadlet(t *testing.T) {
 }
 
 func TestKindOf(t *testing.T) {
-	for err, want := range map[error]ErrKind{
-		nil:              ErrNone,
-		&CommitError{}:   ErrCommit,
-		&HostError{}:     ErrHost,
-		context.Canceled: ErrTransient,
+	for err, want := range map[error]Kind{
+		nil:              KindNone,
+		&CommitError{}:   KindCommit,
+		&HostError{}:     KindHost,
+		context.Canceled: KindTransient,
 	} {
 		if got := KindOf(err); got != want {
 			t.Errorf("KindOf(%v) = %s, want %s", err, got, want)

@@ -18,12 +18,9 @@ import (
 func AffectedUnits(paths []string, rep *Report) ([]string, []Issue) {
 	units := rep.Units
 
-	// quadlet files of the new tree, and the directories that directly hold them
-	var quadlets []File
+	// the directories of the new tree that directly hold quadlet files
 	byDir := map[string][]string{} // dir ("" for root) -> unit names
 	for p, u := range units {
-		f := Classify(p)
-		quadlets = append(quadlets, f)
 		dir := path.Dir(p)
 		if dir == "." {
 			dir = ""
@@ -41,10 +38,8 @@ func AffectedUnits(paths []string, rep *Report) ([]string, []Issue) {
 				set[u] = true
 			}
 		case f.IsDropIn():
-			for _, q := range quadlets {
-				if f.AppliesTo(q.Type, q.Name) {
-					set[units[q.Path]] = true
-				}
+			for _, q := range rep.DropInTargets(f) {
+				set[units[q]] = true
 			}
 		case f.Kind == KindSupport:
 			dirUnits, ok := nearestQuadletDir(p, byDir)

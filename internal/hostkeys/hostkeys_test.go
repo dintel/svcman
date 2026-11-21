@@ -23,16 +23,18 @@ import (
 func TestParseURL(t *testing.T) {
 	tests := []struct {
 		url      string
+		user     string
 		host     string
 		port     int
 		wantErrS string
 	}{
-		{url: "git@github.com:org/repo.git", host: "github.com", port: 22},
+		{url: "git@github.com:org/repo.git", user: "git", host: "github.com", port: 22},
 		{url: "github.com:org/repo.git", host: "github.com", port: 22},
-		{url: "ssh://git@example.com/org/repo.git", host: "example.com", port: 22},
-		{url: "ssh://git@example.com:2222/org/repo.git", host: "example.com", port: 2222},
+		{url: "ssh://git@example.com/org/repo.git", user: "git", host: "example.com", port: 22},
+		{url: "ssh://git@example.com:2222/org/repo.git", user: "git", host: "example.com", port: 2222},
 		{url: "ssh://example.com:22/repo", host: "example.com", port: 22},
-		{url: "ssh://git@[::1]:2222/repo", host: "::1", port: 2222},
+		{url: "ssh://git@[::1]:2222/repo", user: "git", host: "::1", port: 2222},
+		{url: "git@example.com:2222:org/repo.git", user: "git", host: "example.com", port: 2222},
 		{url: "https://example.com/org/repo.git", wantErrS: "not an ssh url"},
 		{url: "/srv/repo.git", wantErrS: "not an ssh url"},
 		{url: "file:///srv/repo.git", wantErrS: "not an ssh url"},
@@ -41,7 +43,7 @@ func TestParseURL(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.url, func(t *testing.T) {
-			host, port, err := ParseURL(tt.url)
+			ep, err := ParseURL(tt.url)
 			if tt.wantErrS != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErrS) {
 					t.Fatalf("err = %v, want containing %q", err, tt.wantErrS)
@@ -51,8 +53,8 @@ func TestParseURL(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if host != tt.host || port != tt.port {
-				t.Errorf("got %s:%d, want %s:%d", host, port, tt.host, tt.port)
+			if ep.User != tt.user || ep.Host != tt.host || ep.Port != tt.port {
+				t.Errorf("got %s@%s:%d, want %s@%s:%d", ep.User, ep.Host, ep.Port, tt.user, tt.host, tt.port)
 			}
 		})
 	}
@@ -307,7 +309,7 @@ func TestMergeNonDefaultPort(t *testing.T) {
 
 func TestWriteFileCreatesDir(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a", "b", "known_hosts")
-	if err := WriteFile(path, []byte("x\n")); err != nil {
+	if err := writeFile(path, []byte("x\n")); err != nil {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(path)
@@ -349,7 +351,7 @@ func TestTrustYes(t *testing.T) {
 	if !strings.Contains(out.String(), "Trust these keys? [y/N]") {
 		t.Errorf("no prompt:\n%s", out.String())
 	}
-	data, err := os.ReadFile(filepath.Join(stateDir, KnownHostsFile))
+	data, err := os.ReadFile(KnownHostsPath(stateDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +376,7 @@ func TestTrustDeclined(t *testing.T) {
 		if !errors.Is(err, ErrDeclined) {
 			t.Fatalf("input %q: err = %v", in, err)
 		}
-		if _, err := os.Stat(filepath.Join(stateDir, KnownHostsFile)); !os.IsNotExist(err) {
+		if _, err := os.Stat(KnownHostsPath(stateDir)); !os.IsNotExist(err) {
 			t.Errorf("input %q: known_hosts written", in)
 		}
 	}
@@ -385,7 +387,7 @@ func TestTrustReplacesAndShowsOld(t *testing.T) {
 	newKey := newEd25519(t)
 	addr := startServer(t, newKey)
 	stateDir := t.TempDir()
-	kh := filepath.Join(stateDir, KnownHostsFile)
+	kh := KnownHostsPath(stateDir)
 	otherLine := knownhosts.Line([]string{"other.com:22"}, oldKey.PublicKey())
 	initial := knownhosts.Line([]string{addr}, oldKey.PublicKey()) + "\n" + otherLine + "\n"
 	if err := os.WriteFile(kh, []byte(initial), 0o644); err != nil { //nolint:gosec // test file

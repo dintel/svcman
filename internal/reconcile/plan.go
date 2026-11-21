@@ -6,7 +6,6 @@ import (
 	"maps"
 	"path"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/dima/svcman/internal/quadlet"
@@ -78,9 +77,8 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 	if len(rep.Errors) > 0 {
 		return nil, &CommitError{Issues: rep.Errors}
 	}
-	newUnits := rep.UnitList()
 	manifestUnits := m.Units()
-	if len(newUnits) == 0 && len(manifestUnits) > 0 {
+	if len(rep.Units) == 0 && len(manifestUnits) > 0 {
 		if _, ok := newTree[quadlet.AllowEmptyMarker]; !ok {
 			return nil, &CommitError{Issues: []quadlet.Issue{{File: ".",
 				Msg: fmt.Sprintf("tree has no units but %d are managed; commit %s to remove them all",
@@ -93,10 +91,27 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 
 	var hostIssues []quadlet.Issue
 	hostIssues, p.Warnings = checkUnowned(rep, host.Unowned, p.Warnings)
+	hostIssues = append(hostIssues, p.planFiles(rep, m, host)...)
+	if len(hostIssues) > 0 {
+		quadlet.SortIssues(hostIssues)
+		return nil, &HostError{Issues: hostIssues}
+	}
 
-	// files
-	for _, rel := range sortedKeys(newTree) {
-		want := Hash(newTree[rel])
+	diff := diffPaths(old, newTree)
+	p.planUnits(old, rep, manifestUnits, diff, st)
+	// pending restarts mean an apply was interrupted, possibly after writing files but
+	// before its reload, so reload again before restarting
+	p.Reload = len(diff) > 0 || len(p.Writes) > 0 || len(p.Deletes) > 0 || len(st.PendingRestarts) > 0
+	quadlet.SortIssues(p.Warnings)
+	return p, nil
+}
+
+// planFiles fills in the plan's manifest, writes, adoptions and deletes, and returns the
+// host files that block applying.
+func (p *Plan) planFiles(rep *quadlet.Report, m *Manifest, host HostView) []quadlet.Issue {
+	var hostIssues []quadlet.Issue
+	for _, rel := range sortedKeys(p.Files) {
+		want := Hash(p.Files[rel])
 		entry := FileEntry{SHA256: want}
 		if u, ok := rep.Units[rel]; ok {
 			entry.Units = []string{u}
@@ -118,16 +133,17 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 		}
 	}
 	for _, rel := range sortedKeys(m.Files) {
-		if _, ok := newTree[rel]; !ok {
+		if _, ok := p.Files[rel]; !ok {
 			p.Deletes = append(p.Deletes, rel)
 		}
 	}
-	if len(hostIssues) > 0 {
-		quadlet.SortIssues(hostIssues)
-		return nil, &HostError{Issues: hostIssues}
-	}
+	return hostIssues
+}
 
-	// units
+// planUnits fills in the plan's stops, starts and restarts. It runs after planFiles. diff
+// holds the paths changed between old and the new tree.
+func (p *Plan) planUnits(old quadlet.Tree, rep *quadlet.Report, manifestUnits, diff []string, st PlanState) {
+	newUnits := rep.UnitList()
 	newSet := toSet(newUnits)
 	manifestSet := toSet(manifestUnits)
 	stops := map[string]bool{}
@@ -137,7 +153,6 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 		}
 	}
 
-	diff := diffPaths(old, newTree)
 	starts := map[string]bool{}
 	restarts := map[string]bool{}
 	switch {
@@ -198,11 +213,6 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 	p.Stops = sortedKeys(stops)
 	p.Starts = sortedKeys(starts)
 	p.Restarts = sortedKeys(restarts)
-	// pending restarts mean an apply was interrupted, possibly after writing files but
-	// before its reload, so reload again before restarting
-	p.Reload = len(diff) > 0 || len(p.Writes) > 0 || len(p.Deletes) > 0 || len(st.PendingRestarts) > 0
-	quadlet.SortIssues(p.Warnings)
-	return p, nil
 }
 
 // checkUnowned compares unowned host files with the desired tree. Collisions that change
@@ -215,13 +225,10 @@ func checkUnowned(rep *quadlet.Report, unowned quadlet.Tree, warnings []quadlet.
 	var errs []quadlet.Issue
 	desiredBase := map[string]string{} // base filename -> path
 	desiredUnit := map[string]string{} // unit -> path
-	var desired []quadlet.File
 	for rel, u := range rep.Units {
 		desiredBase[path.Base(rel)] = rel
 		desiredUnit[u] = rel
-		desired = append(desired, rep.Files[rel])
 	}
-	sort.Slice(desired, func(a, b int) bool { return desired[a].Path < desired[b].Path })
 
 	unownedRep := quadlet.Validate(unowned)
 	for _, rel := range sortedKeys(unowned) {
@@ -242,15 +249,13 @@ func checkUnowned(rep *quadlet.Report, unowned quadlet.Tree, warnings []quadlet.
 			continue
 		}
 		var applies []string
-		for _, q := range desired {
-			if f.AppliesTo(q.Type, q.Name) {
-				applies = append(applies, rep.Units[q.Path])
-			}
+		for _, q := range rep.DropInTargets(f) {
+			applies = append(applies, rep.Units[q])
 		}
 		if len(applies) == 0 {
 			continue
 		}
-		sort.Strings(applies)
+		slices.Sort(applies)
 		setsName := false
 		if u, err := quadlet.Parse(rel, unowned[rel]); err == nil {
 			setsName = len(u.FindKey("ServiceName")) > 0

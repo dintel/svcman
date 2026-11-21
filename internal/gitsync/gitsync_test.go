@@ -30,6 +30,7 @@ import (
 
 	"github.com/dima/svcman/internal/config"
 	"github.com/dima/svcman/internal/hostkeys"
+	"github.com/dima/svcman/internal/quadlet"
 )
 
 const testScheme = "svcmantest"
@@ -343,19 +344,19 @@ func TestFilesCommitErrors(t *testing.T) {
 
 	tests := []struct {
 		name, path string
-		want       []Problem
+		want       []quadlet.Issue
 	}{
-		{"symlink and submodule", "system", []Problem{
-			{"system/link", "symlinks are not supported"},
-			{"system/vendor/lib", "submodules are not supported"},
+		{"symlink and submodule", "system", []quadlet.Issue{
+			{File: "system/link", Msg: "symlinks are not supported"},
+			{File: "system/vendor/lib", Msg: "submodules are not supported"},
 		}},
-		{"from root", ".", []Problem{
-			{"system/link", "symlinks are not supported"},
-			{"system/vendor/lib", "submodules are not supported"},
+		{"from root", ".", []quadlet.Issue{
+			{File: "system/link", Msg: "symlinks are not supported"},
+			{File: "system/vendor/lib", Msg: "submodules are not supported"},
 		}},
-		{"missing path", "nope", []Problem{{"nope", "path not found in commit"}}},
-		{"missing nested path", "system/nope/deeper", []Problem{{"system/nope/deeper", "path not found in commit"}}},
-		{"path is a file", "file", []Problem{{"file", "path is not a directory"}}},
+		{"missing path", "nope", []quadlet.Issue{{File: "nope", Msg: "path not found in commit"}}},
+		{"missing nested path", "system/nope/deeper", []quadlet.Issue{{File: "system/nope/deeper", Msg: "path not found in commit"}}},
+		{"path is a file", "file", []quadlet.Issue{{File: "file", Msg: "path is not a directory"}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -364,12 +365,12 @@ func TestFilesCommitErrors(t *testing.T) {
 			if !errors.As(err, &ce) {
 				t.Fatalf("err = %v, want *CommitError", err)
 			}
-			if len(ce.Problems) != len(tt.want) {
-				t.Fatalf("problems = %v, want %v", ce.Problems, tt.want)
+			if len(ce.Issues) != len(tt.want) {
+				t.Fatalf("problems = %v, want %v", ce.Issues, tt.want)
 			}
 			for i := range tt.want {
-				if ce.Problems[i] != tt.want[i] {
-					t.Errorf("problem[%d] = %v, want %v", i, ce.Problems[i], tt.want[i])
+				if ce.Issues[i] != tt.want[i] {
+					t.Errorf("problem[%d] = %v, want %v", i, ce.Issues[i], tt.want[i])
 				}
 			}
 		})
@@ -461,9 +462,9 @@ func TestFilesUnsafeNames(t *testing.T) {
 				if !errors.As(err, &ce) {
 					t.Fatalf("Files(%s) = %v, %v; want *CommitError", dir, keys(got), err)
 				}
-				if len(ce.Problems) != 1 || ce.Problems[0].Path != "system" ||
-					!strings.Contains(ce.Problems[0].Msg, "name") {
-					t.Errorf("problems = %+v", ce.Problems)
+				if len(ce.Issues) != 1 || ce.Issues[0].File != "system" ||
+					!strings.Contains(ce.Issues[0].Msg, "name") {
+					t.Errorf("problems = %+v", ce.Issues)
 				}
 			}
 		})

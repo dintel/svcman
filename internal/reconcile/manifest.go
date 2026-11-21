@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/dima/svcman/internal/fsutil"
@@ -18,6 +19,11 @@ import (
 
 // ManifestFile is the manifest's name inside state_dir.
 const ManifestFile = "manifest.json"
+
+// ManifestPath returns the manifest path inside stateDir.
+func ManifestPath(stateDir string) string {
+	return filepath.Join(stateDir, ManifestFile)
+}
 
 // FileEntry records one owned file: the hash of the content svcman wrote and, for quadlet
 // base files only, the units it generates.

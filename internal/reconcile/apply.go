@@ -14,30 +14,30 @@ import (
 	"github.com/dima/svcman/internal/systemd"
 )
 
-// ErrKind classifies a failed reconcile.
-type ErrKind string
+// Kind classifies a failed reconcile.
+type Kind string
 
-// Error kinds. ErrNone means the apply ran to completion (per-unit failures aside).
+// Error kinds. KindNone means the apply ran to completion (per-unit failures aside).
 const (
-	ErrNone      ErrKind = "none"
-	ErrCommit    ErrKind = "commit"    // the commit is invalid; reject it
-	ErrHost      ErrKind = "host"      // the host blocks applying; retry on every run
-	ErrTransient ErrKind = "transient" // D-Bus failure or cancellation; retry
+	KindNone      Kind = "none"
+	KindCommit    Kind = "commit"    // the commit is invalid; reject it
+	KindHost      Kind = "host"      // the host blocks applying; retry on every run
+	KindTransient Kind = "transient" // D-Bus failure or cancellation; retry
 )
 
 // KindOf returns the kind of an error returned by MakePlan or Apply.
-func KindOf(err error) ErrKind {
+func KindOf(err error) Kind {
 	var ce *CommitError
 	var he *HostError
 	switch {
 	case err == nil:
-		return ErrNone
+		return KindNone
 	case errors.As(err, &ce):
-		return ErrCommit
+		return KindCommit
 	case errors.As(err, &he):
-		return ErrHost
+		return KindHost
 	default:
-		return ErrTransient
+		return KindTransient
 	}
 }
 
@@ -49,10 +49,10 @@ type Result struct {
 	Stopped    []string
 	Started    []string
 	Restarted  []string
-	UnitErrors map[string]string // unit -> error, from starts and restarts
+	UnitErrors map[string]string // unit -> error, from starts and restarts; nil when none failed
 	Warnings   []quadlet.Issue
-	Err        error
-	ErrKind    ErrKind
+	// Err is nil when the apply ran to completion; KindOf classifies it.
+	Err error
 }
 
 // faultPoint names a place where a test can make Apply fail as if the process died.
@@ -95,9 +95,9 @@ type Applier struct {
 // A plan with nothing to do and an unchanged manifest returns without touching the disk.
 func (a *Applier) Apply(ctx context.Context, p *Plan, m *Manifest,
 	savePending func(restarts []string) error) Result {
-	res := Result{UnitErrors: map[string]string{}, Warnings: p.Warnings, ErrKind: ErrNone}
-	fail := func(kind ErrKind, err error) Result {
-		res.Err, res.ErrKind = err, kind
+	res := Result{Warnings: p.Warnings}
+	fail := func(err error) Result {
+		res.Err = err
 		return res
 	}
 	if p.Empty() && p.Manifest.Equal(m) {
@@ -109,60 +109,69 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, m *Manifest,
 		failed, err := a.Systemd.Stop(ctx, p.Stops)
 		res.Stopped = res.recordUnits(p.Stops, failed)
 		if err != nil {
-			return fail(ErrTransient, fmt.Errorf("stop units: %w", err))
+			return fail(fmt.Errorf("stop units: %w", err))
 		}
 		if len(failed) > 0 {
-			issues := make([]quadlet.Issue, 0, len(failed))
+			msgs := make([]string, 0, len(failed))
 			for _, u := range sortedKeys(failed) {
-				issues = append(issues, quadlet.Issue{File: ".", Msg: "stop " + u + ": " + failed[u].Error()})
+				msgs = append(msgs, "stop "+u+": "+failed[u].Error())
 			}
-			return fail(ErrHost, &HostError{Issues: issues})
+			return fail(hostError(msgs...))
 		}
 	}
 
 	// 2. pending restarts
 	if err := savePending(p.Restarts); err != nil {
-		return fail(ErrHost, &HostError{Issues: []quadlet.Issue{{File: ".", Msg: "save pending restarts: " + err.Error()}}})
+		return fail(hostError("save pending restarts: " + err.Error()))
 	}
 
 	// 3. files
 	fileErr := a.applyFiles(p, m, &res)
 	var fe *faultError
 	if errors.As(fileErr, &fe) {
-		return fail(ErrTransient, fileErr)
+		return fail(fileErr)
 	}
 
 	// 4. reload
 	if p.Reload {
 		if err := a.inject(faultBeforeReload, 0); err != nil {
-			return fail(ErrTransient, err)
+			return fail(err)
 		}
 		if err := a.Systemd.Reload(ctx); err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return fail(ErrTransient, fmt.Errorf("reload: %w", err))
+				return fail(fmt.Errorf("reload: %w", err))
 			}
-			return fail(ErrHost, &HostError{Issues: []quadlet.Issue{{File: ".", Msg: "daemon-reload: " + err.Error()}}})
+			return fail(hostError("daemon-reload: " + err.Error()))
 		}
 	}
 
 	// 5. a partial file step leaves the commit unapplied
 	if fileErr != nil {
-		return fail(ErrHost, &HostError{Issues: []quadlet.Issue{{File: ".", Msg: fileErr.Error()}}})
+		return fail(hostError(fileErr.Error()))
 	}
 
 	// 6. start and restart
 	if len(p.Starts)+len(p.Restarts) > 0 {
 		if err := a.inject(faultBeforeRestarts, 0); err != nil {
-			return fail(ErrTransient, err)
+			return fail(err)
 		}
 		failed, err := a.Systemd.StartOrRestart(ctx, p.Starts, p.Restarts)
 		res.Started = res.recordUnits(p.Starts, failed)
 		res.Restarted = res.recordUnits(p.Restarts, failed)
 		if err != nil {
-			return fail(ErrTransient, fmt.Errorf("start units: %w", err))
+			return fail(fmt.Errorf("start units: %w", err))
 		}
 	}
 	return res
+}
+
+// hostError returns a *HostError with one tree-wide issue per message.
+func hostError(msgs ...string) *HostError {
+	issues := make([]quadlet.Issue, 0, len(msgs))
+	for _, m := range msgs {
+		issues = append(issues, quadlet.Issue{File: ".", Msg: m})
+	}
+	return &HostError{Issues: issues}
 }
 
 // applyFiles deletes and writes files, saving the manifest after each one. The error is a
@@ -230,6 +239,9 @@ func (r *Result) recordUnits(units []string, failed map[string]error) []string {
 	var ok []string
 	for _, u := range units {
 		if err, bad := failed[u]; bad && err != nil {
+			if r.UnitErrors == nil {
+				r.UnitErrors = map[string]string{}
+			}
 			r.UnitErrors[u] = err.Error()
 			continue
 		}

@@ -156,12 +156,12 @@ func newHarness(t *testing.T, st *state.State, version string) *harness {
 		sha := h.shaOf(p.Files)
 		h.applied = append(h.applied, sha)
 		if err := savePending(p.Restarts); err != nil {
-			return reconcile.Result{ErrKind: reconcile.ErrHost, Err: err}
+			return reconcile.Result{Err: err}
 		}
 		if h.applyRes != nil {
 			return h.applyRes(sha, p)
 		}
-		return reconcile.Result{ErrKind: reconcile.ErrNone}
+		return reconcile.Result{}
 	}
 	h.w = w
 	return h
@@ -302,7 +302,7 @@ func TestFailedUnitsRetried(t *testing.T) {
 	h.sync.head = shaA
 	fail := true
 	h.applyRes = func(sha string, _ *reconcile.Plan) reconcile.Result {
-		r := reconcile.Result{ErrKind: reconcile.ErrNone}
+		r := reconcile.Result{}
 		if fail {
 			r.UnitErrors = map[string]string{"a.service": "start failed"}
 		}
@@ -355,7 +355,7 @@ func TestHostErrorRetriedEveryRun(t *testing.T) {
 	// a host error from apply keeps the pending restarts saved before touching files
 	h.planErr = nil
 	h.applyRes = func(sha string, _ *reconcile.Plan) reconcile.Result {
-		return reconcile.Result{ErrKind: reconcile.ErrHost, Err: hostErr}
+		return reconcile.Result{Err: hostErr}
 	}
 	st := h.run()
 	if st.LastAppliedSHA != shaA || !reflect.DeepEqual(st.PendingRestarts, []string{"r.service"}) {
@@ -390,7 +390,7 @@ func TestTargetTreeErrors(t *testing.T) {
 	t.Run("commit error rejects", func(t *testing.T) {
 		h := newHarness(t, nil, "v1")
 		h.sync.head = shaB
-		h.sync.fileErr[shaB] = &gitsync.CommitError{Problems: []gitsync.Problem{{Path: "system", Msg: "path not found in commit"}}}
+		h.sync.fileErr[shaB] = &gitsync.CommitError{Issues: []quadlet.Issue{{File: "system", Msg: "path not found in commit"}}}
 		st := h.run()
 		if st.RejectedSHA != shaB || len(h.plans) != 0 {
 			t.Errorf("state = %+v", st)
@@ -417,7 +417,7 @@ func TestTargetTreeErrors(t *testing.T) {
 		h := newHarness(t, &state.State{LastAppliedSHA: shaA, RejectedSHA: shaB, RejectedByVersion: "v1",
 			RejectedReason: "bad"}, "v1")
 		h.sync.head = shaB
-		h.sync.fileErr[shaA] = &gitsync.CommitError{Problems: []gitsync.Problem{{Path: "system", Msg: "path not found in commit"}}}
+		h.sync.fileErr[shaA] = &gitsync.CommitError{Issues: []quadlet.Issue{{File: "system", Msg: "path not found in commit"}}}
 		st := h.run()
 		if st.RejectedSHA != shaB || st.RejectedReason != "bad" || st.LastAppliedSHA != shaA ||
 			!strings.Contains(st.LastError, "path not found") {
@@ -487,7 +487,7 @@ func TestStatusMessages(t *testing.T) {
 	h.sync.trees[shaA] = treeOf("a.container")
 	h.sync.head = shaA
 	h.applyRes = func(sha string, _ *reconcile.Plan) reconcile.Result {
-		return reconcile.Result{ErrKind: reconcile.ErrNone,
+		return reconcile.Result{
 			UnitErrors: map[string]string{"a.service": "x", "b.service": "y"},
 			Warnings:   []quadlet.Issue{{File: "x.conf", Msg: "w"}}}
 	}
@@ -671,7 +671,7 @@ func TestDefaultPlanApply(t *testing.T) {
 	}
 
 	// a corrupt manifest fails the run without advancing
-	if err := os.WriteFile(filepath.Join(stateDir, reconcile.ManifestFile), []byte("{"), 0o600); err != nil {
+	if err := os.WriteFile(reconcile.ManifestPath(stateDir), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	syncer.head = shaA

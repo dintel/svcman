@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-git/go-git/v5/plumbing/transport"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 
@@ -46,38 +46,54 @@ var Algorithms = []string{
 // errCaptured aborts the handshake once the host key has been captured.
 var errCaptured = errors.New("host key captured")
 
-// ParseURL returns the host and port of an ssh repo URL, either scp-style
-// (git@host:path) or ssh://user@host:port/path. The port defaults to 22.
-func ParseURL(u string) (host string, port int, err error) {
+// DefaultSSHPort is the port of an ssh repo URL that doesn't name one.
+const DefaultSSHPort = 22
+
+// Endpoint is the ssh server of a repo URL.
+type Endpoint struct {
+	User string // empty when the URL names none
+	Host string // without the brackets of an IPv6 literal
+	Port int
+}
+
+// Address returns the endpoint's host:port in the form used for dialing and in known_hosts.
+func (e Endpoint) Address() string { return Address(e.Host, e.Port) }
+
+// ParseURL returns the endpoint of an ssh repo URL, either scp-style
+// (git@host:path) or ssh://user@host:port/path. The port defaults to
+// DefaultSSHPort. It uses go-git's parser, so trust-host and the daemon's
+// fetch agree on the host and port.
+func ParseURL(u string) (Endpoint, error) {
 	if config.ClassifyURL(u) != config.URLSSH {
-		return "", 0, fmt.Errorf("repo url %q is not an ssh url", u)
+		return Endpoint{}, fmt.Errorf("repo url %q is not an ssh url", u)
 	}
-	if !strings.HasPrefix(u, "ssh://") {
-		// scp-style: [user@]host:path
-		rest := u[strings.Index(u, "@")+1:]
-		return rest[:strings.Index(rest, ":")], 22, nil
-	}
-	pu, err := url.Parse(u)
+	ep, err := transport.NewEndpoint(u)
 	if err != nil {
-		return "", 0, fmt.Errorf("parse repo url: %w", err)
+		return Endpoint{}, fmt.Errorf("parse repo url: %w", err)
 	}
-	host = pu.Hostname()
+	// go-git keeps the brackets of an IPv6 literal
+	host := strings.TrimSuffix(strings.TrimPrefix(ep.Host, "["), "]")
 	if host == "" {
-		return "", 0, fmt.Errorf("repo url %q has no host", u)
+		return Endpoint{}, fmt.Errorf("repo url %q has no host", u)
 	}
-	port = 22
-	if p := pu.Port(); p != "" {
-		port, err = strconv.Atoi(p)
-		if err != nil || port < 1 || port > 65535 {
-			return "", 0, fmt.Errorf("repo url %q has an invalid port", u)
-		}
+	port := ep.Port
+	if port == 0 {
+		port = DefaultSSHPort
 	}
-	return host, port, nil
+	if port < 1 || port > 65535 {
+		return Endpoint{}, fmt.Errorf("repo url %q has an invalid port", u)
+	}
+	return Endpoint{User: ep.User, Host: host, Port: port}, nil
 }
 
 // Address returns host:port in the form used for dialing.
 func Address(host string, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// KnownHostsPath returns the known_hosts path inside stateDir.
+func KnownHostsPath(stateDir string) string {
+	return filepath.Join(stateDir, KnownHostsFile)
 }
 
 // Scan connects to addr once per algorithm, restricting the negotiation to that
@@ -260,9 +276,9 @@ func hostMatches(entry, norm string) bool {
 	return hmac.Equal(mac.Sum(nil), want)
 }
 
-// WriteFile atomically replaces path with data (mode 0644), creating the
+// writeFile atomically replaces path with data (mode 0644), creating the
 // parent directory (0755) if missing.
-func WriteFile(path string, data []byte) error {
+func writeFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // state_dir is world-readable by design
 		return fmt.Errorf("create %s: %w", dir, err)
@@ -285,17 +301,17 @@ var ErrDeclined = errors.New("host keys not trusted")
 // they replace, if different), asks for confirmation and on "y" writes them
 // to <state_dir>/known_hosts.
 func Trust(ctx context.Context, opts Options) error {
-	host, port, err := ParseURL(opts.URL)
+	ep, err := ParseURL(opts.URL)
 	if err != nil {
 		return err
 	}
-	addr := Address(host, port)
+	addr := ep.Address()
 	keys, err := Scan(ctx, addr, Algorithms, DefaultDialTimeout)
 	if err != nil {
 		return err
 	}
 
-	khPath := filepath.Join(opts.StateDir, KnownHostsFile)
+	khPath := KnownHostsPath(opts.StateDir)
 	existing, err := os.ReadFile(khPath) //nolint:gosec // path is under the configured state_dir
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read %s: %w", khPath, err)
@@ -321,7 +337,7 @@ func Trust(ctx context.Context, opts Options) error {
 		_, _ = fmt.Fprintln(out, "not written")
 		return ErrDeclined
 	}
-	if err := WriteFile(khPath, merged); err != nil {
+	if err := writeFile(khPath, merged); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(out, "wrote %s\n", khPath)

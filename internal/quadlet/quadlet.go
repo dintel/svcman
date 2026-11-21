@@ -3,6 +3,7 @@
 package quadlet
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"path"
@@ -168,113 +169,144 @@ func (r *Report) UnitList() []string {
 	return slices.Compact(slices.Sorted(maps.Values(r.Units)))
 }
 
+// DropInTargets returns the sorted paths of the report's quadlet files that drop-in f
+// applies to.
+func (r *Report) DropInTargets(f File) []string {
+	var targets []string
+	for p := range r.Units {
+		if q := r.Files[p]; f.AppliesTo(q.Type, q.Name) {
+			targets = append(targets, p)
+		}
+	}
+	slices.Sort(targets)
+	return targets
+}
+
 // Validate classifies and parses the tree, resolves unit names and checks the supported
 // quadlet subset. Every violation is reported; nothing stops at the first error.
 func Validate(tree Tree) *Report {
-	r := &Report{Files: map[string]File{}, Units: map[string]string{}}
-	paths := slices.Sorted(maps.Keys(tree))
+	v := &validator{
+		r:          &Report{Files: map[string]File{}, Units: map[string]string{}},
+		baseFiles:  map[string]string{},
+		dropInKeys: map[string]string{},
+	}
+	for _, p := range slices.Sorted(maps.Keys(tree)) {
+		v.checkFile(p, tree[p])
+	}
+	v.checkDropInTargets()
+	v.checkUnitCollisions()
+	SortIssues(v.r.Errors)
+	SortIssues(v.r.Warnings)
+	return v.r
+}
 
-	errf := func(file string, line int, format string, args ...any) {
-		r.Errors = append(r.Errors, Issue{File: file, Line: line, Msg: fmt.Sprintf(format, args...)})
+// validator holds the state Validate builds up across files.
+type validator struct {
+	r          *Report
+	quadlets   []File
+	dropIns    []File
+	baseFiles  map[string]string // base filename -> first path
+	dropInKeys map[string]string // dropin dir name + "/" + conf name -> first path
+}
+
+func (v *validator) errf(file string, line int, format string, args ...any) {
+	v.r.Errors = append(v.r.Errors, Issue{File: file, Line: line, Msg: fmt.Sprintf(format, args...)})
+}
+
+// checkFile classifies p and runs the checks that need only p itself and the files before it.
+func (v *validator) checkFile(p string, data []byte) {
+	f := Classify(p)
+	v.r.Files[p] = f
+	switch {
+	case f.Kind == KindQuadlet:
+		v.quadlets = append(v.quadlets, f)
+	case f.IsDropIn():
+		v.dropIns = append(v.dropIns, f)
+	default:
+		return
 	}
 
-	var quadlets, dropIns []File
-	baseFiles := map[string]string{}  // base filename -> first path
-	dropInKeys := map[string]string{} // dropin dir name + "/" + conf name -> first path
-	for _, p := range paths {
-		f := Classify(p)
-		r.Files[p] = f
-		switch {
-		case f.Kind == KindQuadlet:
-			quadlets = append(quadlets, f)
-		case f.IsDropIn():
-			dropIns = append(dropIns, f)
-		default:
-			continue
-		}
-
-		var u *Unit
-		parsed, err := Parse(p, tree[p])
-		if err != nil {
-			if pe, ok := err.(*ParseError); ok {
-				errf(p, pe.Line, "%s", pe.Msg)
-			} else {
-				errf(p, 0, "%v", err)
-			}
+	u, err := Parse(p, data)
+	if err != nil {
+		var pe *ParseError
+		if errors.As(err, &pe) {
+			v.errf(p, pe.Line, "%s", pe.Msg)
 		} else {
-			u = parsed
+			v.errf(p, 0, "%v", err)
 		}
+		u = nil
+	}
+	if f.Kind == KindQuadlet {
+		v.checkQuadlet(f, u)
+		return
+	}
+	v.checkDropIn(f, u)
+}
 
-		if f.Kind == KindQuadlet {
-			base := path.Base(p)
-			if strings.Contains(base, "@") {
-				errf(p, 0, "templates (@) are not supported")
-			}
-			if first, ok := baseFiles[base]; ok {
-				errf(p, 0, "duplicate base filename %q, also at %s (quadlet would drop one)", base, first)
-			} else {
-				baseFiles[base] = p
-			}
-			if u != nil && !u.HasSection(typeInfo[f.Type].section) {
-				errf(p, 0, "missing [%s] section", typeInfo[f.Type].section)
-			}
-			r.Units[p] = unitName(f, u)
-			continue
-		}
+// checkQuadlet checks a quadlet file and records its unit name. u is nil if it didn't parse.
+func (v *validator) checkQuadlet(f File, u *Unit) {
+	base := path.Base(f.Path)
+	if strings.Contains(base, "@") {
+		v.errf(f.Path, 0, "templates (@) are not supported")
+	}
+	if first, ok := v.baseFiles[base]; ok {
+		v.errf(f.Path, 0, "duplicate base filename %q, also at %s (quadlet would drop one)", base, first)
+	} else {
+		v.baseFiles[base] = f.Path
+	}
+	if u != nil && !u.HasSection(typeInfo[f.Type].section) {
+		v.errf(f.Path, 0, "missing [%s] section", typeInfo[f.Type].section)
+	}
+	v.r.Units[f.Path] = unitName(f, u)
+}
 
-		// drop-in
-		if strings.Contains(f.DropInDir, "@") {
-			errf(p, 0, "templates (@) are not supported in drop-in directory %q", f.DropInDir)
-		}
-		key := f.DropInDir + "/" + path.Base(p)
-		if first, ok := dropInKeys[key]; ok {
-			errf(p, 0, "duplicate drop-in %s, also at %s (quadlet would mask one)", key, first)
-		} else {
-			dropInKeys[key] = p
-		}
-		if u != nil {
-			for _, e := range u.FindKey("ServiceName") {
-				errf(p, e.Line, "ServiceName= is not allowed in drop-ins")
-			}
+// checkDropIn checks a drop-in on its own. u is nil if it didn't parse.
+func (v *validator) checkDropIn(f File, u *Unit) {
+	if strings.Contains(f.DropInDir, "@") {
+		v.errf(f.Path, 0, "templates (@) are not supported in drop-in directory %q", f.DropInDir)
+	}
+	key := f.DropInDir + "/" + path.Base(f.Path)
+	if first, ok := v.dropInKeys[key]; ok {
+		v.errf(f.Path, 0, "duplicate drop-in %s, also at %s (quadlet would mask one)", key, first)
+	} else {
+		v.dropInKeys[key] = f.Path
+	}
+	if u != nil {
+		for _, e := range u.FindKey("ServiceName") {
+			v.errf(f.Path, e.Line, "ServiceName= is not allowed in drop-ins")
 		}
 	}
+}
 
-	// per-unit drop-ins need a matching base file; prefix drop-ins should match something
-	for _, d := range dropIns {
+// checkDropInTargets requires a matching base file for per-unit drop-ins and warns about
+// prefix drop-ins that match nothing.
+func (v *validator) checkDropInTargets() {
+	for _, d := range v.dropIns {
 		switch d.Kind {
 		case KindUnitDropIn:
-			if _, ok := baseFiles[d.Name+"."+d.Type]; !ok {
-				errf(d.Path, 0, "drop-in has no matching %s.%s", d.Name, d.Type)
+			if _, ok := v.baseFiles[d.Name+"."+d.Type]; !ok {
+				v.errf(d.Path, 0, "drop-in has no matching %s.%s", d.Name, d.Type)
 			}
 		case KindPrefixDropIn:
-			matched := false
-			for _, q := range quadlets {
-				if d.AppliesTo(q.Type, q.Name) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				r.Warnings = append(r.Warnings, Issue{File: d.Path,
+			if len(v.r.DropInTargets(d)) == 0 {
+				v.r.Warnings = append(v.r.Warnings, Issue{File: d.Path,
 					Msg: fmt.Sprintf("prefix drop-in %s matches no %s file", d.DropInDir, d.Type)})
 			}
 		}
 	}
+}
 
-	// unit name collisions
+// checkUnitCollisions reports quadlet files that generate the same unit name.
+func (v *validator) checkUnitCollisions() {
 	byUnit := map[string]string{}
-	for _, q := range quadlets {
-		name := r.Units[q.Path]
+	for _, q := range v.quadlets {
+		name := v.r.Units[q.Path]
 		if first, ok := byUnit[name]; ok {
-			errf(q.Path, 0, "unit name %s is also generated by %s", name, first)
+			v.errf(q.Path, 0, "unit name %s is also generated by %s", name, first)
 		} else {
 			byUnit[name] = q.Path
 		}
 	}
-
-	SortIssues(r.Errors)
-	SortIssues(r.Warnings)
-	return r
 }
 
 // SortIssues sorts issues by file, then line, keeping the order of equal ones.
