@@ -14,7 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/dima/svcman/internal/fsutil"
+	"github.com/dintel/svcman/internal/fsutil"
 )
 
 // ManifestFile is the manifest's name inside state_dir.

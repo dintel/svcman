@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dima/svcman/internal/state"
+	"github.com/dintel/svcman/internal/state"
 )
 
 func runArgs(t *testing.T, args ...string) (code int, stdout, stderr string) {

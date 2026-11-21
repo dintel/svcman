@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dima/svcman/internal/quadlet"
+	"github.com/dintel/svcman/internal/quadlet"
 )
 
 const (

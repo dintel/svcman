@@ -23,7 +23,7 @@ jobs:
           go-version: stable
 
       - name: install svcman
-        run: go install github.com/dima/svcman/cmd/svcman@vX.Y.Z
+        run: go install github.com/dintel/svcman/cmd/svcman@vX.Y.Z
 
       - name: validate quadlets
         run: svcman validate system/

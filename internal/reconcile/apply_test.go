@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dima/svcman/internal/quadlet"
-	"github.com/dima/svcman/internal/systemd"
+	"github.com/dintel/svcman/internal/quadlet"
+	"github.com/dintel/svcman/internal/systemd"
 )
 
 const ctrC = "[Container]\nImage=c:1\n"

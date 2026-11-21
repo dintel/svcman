@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dima/svcman/internal/gitsync"
-	"github.com/dima/svcman/internal/quadlet"
-	"github.com/dima/svcman/internal/reconcile"
-	"github.com/dima/svcman/internal/state"
-	"github.com/dima/svcman/internal/systemd"
+	"github.com/dintel/svcman/internal/gitsync"
+	"github.com/dintel/svcman/internal/quadlet"
+	"github.com/dintel/svcman/internal/reconcile"
+	"github.com/dintel/svcman/internal/state"
+	"github.com/dintel/svcman/internal/systemd"
 )
 
 const (

@@ -10,9 +10,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/dima/svcman/internal/config"
-	"github.com/dima/svcman/internal/server"
-	"github.com/dima/svcman/internal/systemd"
+	"github.com/dintel/svcman/internal/config"
+	"github.com/dintel/svcman/internal/server"
+	"github.com/dintel/svcman/internal/systemd"
 )
 
 // Deps are the external dependencies of Run, injected so tests can use an in-process git

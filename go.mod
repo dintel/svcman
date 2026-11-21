@@ -1,4 +1,4 @@
-module github.com/dima/svcman
+module github.com/dintel/svcman
 
 go 1.26.11
 

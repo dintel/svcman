@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/dima/svcman/internal/quadlet"
+	"github.com/dintel/svcman/internal/quadlet"
 )
 
 // CommitError means the commit can't be applied as it is. The worker rejects it.

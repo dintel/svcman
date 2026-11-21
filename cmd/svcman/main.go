@@ -15,13 +15,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/dima/svcman/internal/config"
-	"github.com/dima/svcman/internal/daemon"
-	"github.com/dima/svcman/internal/gitsync"
-	"github.com/dima/svcman/internal/hostkeys"
-	"github.com/dima/svcman/internal/quadlet"
-	"github.com/dima/svcman/internal/state"
-	"github.com/dima/svcman/internal/systemd"
+	"github.com/dintel/svcman/internal/config"
+	"github.com/dintel/svcman/internal/daemon"
+	"github.com/dintel/svcman/internal/gitsync"
+	"github.com/dintel/svcman/internal/hostkeys"
+	"github.com/dintel/svcman/internal/quadlet"
+	"github.com/dintel/svcman/internal/state"
+	"github.com/dintel/svcman/internal/systemd"
 )
 
 // version is set at build time via -ldflags "-X main.version=...".

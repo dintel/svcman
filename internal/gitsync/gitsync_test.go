@@ -28,9 +28,9 @@ import (
 	"github.com/go-git/go-git/v5/storage/filesystem"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/dima/svcman/internal/config"
-	"github.com/dima/svcman/internal/hostkeys"
-	"github.com/dima/svcman/internal/quadlet"
+	"github.com/dintel/svcman/internal/config"
+	"github.com/dintel/svcman/internal/hostkeys"
+	"github.com/dintel/svcman/internal/quadlet"
 )
 
 const testScheme = "svcmantest"

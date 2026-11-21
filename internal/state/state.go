@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dima/svcman/internal/fsutil"
-	"github.com/dima/svcman/internal/reconcile"
+	"github.com/dintel/svcman/internal/fsutil"
+	"github.com/dintel/svcman/internal/reconcile"
 )
 
 // File is the state file's name inside state_dir.

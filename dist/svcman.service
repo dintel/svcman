@@ -1,6 +1,6 @@
 [Unit]
 Description=svcman: GitOps sync of podman quadlets
-Documentation=https://github.com/dima/svcman
+Documentation=https://github.com/dintel/svcman
 After=network-online.target
 Wants=network-online.target
 

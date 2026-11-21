@@ -9,7 +9,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/dima/svcman/internal/quadlet"
+	"github.com/dintel/svcman/internal/quadlet"
 )
 
 // TempSuffix ends the name of every temp file svcman creates in target_dir.

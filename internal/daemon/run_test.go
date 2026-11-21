@@ -19,9 +19,9 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/transport/server"
 	"github.com/go-git/go-git/v5/storage/memory"
 
-	"github.com/dima/svcman/internal/config"
-	"github.com/dima/svcman/internal/gitsync"
-	"github.com/dima/svcman/internal/systemd"
+	"github.com/dintel/svcman/internal/config"
+	"github.com/dintel/svcman/internal/gitsync"
+	"github.com/dintel/svcman/internal/systemd"
 )
 
 type runEnv struct {

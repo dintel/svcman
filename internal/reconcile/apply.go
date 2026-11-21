@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/dima/svcman/internal/fsutil"
-	"github.com/dima/svcman/internal/quadlet"
-	"github.com/dima/svcman/internal/systemd"
+	"github.com/dintel/svcman/internal/fsutil"
+	"github.com/dintel/svcman/internal/quadlet"
+	"github.com/dintel/svcman/internal/systemd"
 )
 
 // Kind classifies a failed reconcile.

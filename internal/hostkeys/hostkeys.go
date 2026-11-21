@@ -24,8 +24,8 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 
-	"github.com/dima/svcman/internal/config"
-	"github.com/dima/svcman/internal/fsutil"
+	"github.com/dintel/svcman/internal/config"
+	"github.com/dintel/svcman/internal/fsutil"
 )
 
 // KnownHostsFile is the file name of the known_hosts file inside state_dir.
