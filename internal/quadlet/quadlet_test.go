@@ -357,6 +357,22 @@ func TestReadDir(t *testing.T) {
 		t.Errorf("issues = %v", issues)
 	}
 
+	// a worktree or submodule checkout has a root .git file, not a directory
+	wt := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: /elsewhere"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "a.container"), []byte(ctr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tree, issues, err = ReadDir(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Tree{"a.container": []byte(ctr)}); !reflect.DeepEqual(tree, want) || len(issues) != 0 {
+		t.Errorf("worktree: tree = %v, issues = %v", tree, issues)
+	}
+
 	if _, _, err := ReadDir(filepath.Join(dir, "missing")); err == nil {
 		t.Error("expected error for missing dir")
 	}
