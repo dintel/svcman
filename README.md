@@ -83,6 +83,19 @@ A prefix drop-in that matches no unit is a warning. Podman's quadlet generator r
 
 ## Install
 
+### From a release
+
+Releases contain static linux amd64 and arm64 binaries. As root:
+
+```sh
+curl -fsSLO https://github.com/dintel/svcman/releases/latest/download/install.sh
+sh install.sh           # or: sh install.sh v0.1.0
+```
+
+`install.sh` checks the archive against `SHA256SUMS`, installs `/usr/local/bin/svcman` and `/etc/systemd/system/svcman.service`, and creates `/etc/svcman/config.yaml` from the example unless it already exists. A fresh install isn't enabled or started; continue with steps 2–4 below (step 4 only needs the `systemctl` commands). Running it again upgrades svcman and restarts it if it's running.
+
+### From source
+
 1. Build and install the binary:
 
    ```sh
@@ -229,7 +242,10 @@ A valid signature returns 202 and triggers a sync; a bad or missing one returns 
 ```sh
 make test    # go test ./... (no git binary, root or systemd needed)
              # TestUnitNamesMatchQuadlet also checks unit names against podman's
-             # generator (quadlet -dryrun) when /usr/libexec/podman/quadlet exists
+             # generator (quadlet -dryrun) when quadlet 5.8+ is installed
 make lint    # golangci-lint
 make build   # static binary in bin/svcman, version from git describe
+make package GOARCH=arm64   # release archive in build/
 ```
+
+To release, push a tag: `git tag -s v0.1.0 && git push origin v0.1.0`. The `release` workflow runs the tests, builds both archives and publishes them with `install.sh` and `SHA256SUMS`.

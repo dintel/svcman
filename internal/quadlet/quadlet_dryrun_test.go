@@ -3,6 +3,7 @@ package quadlet
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec" // test only: production code never execs; this test runs podman's generator when installed
@@ -22,6 +23,17 @@ const quadletBin = "/usr/libexec/podman/quadlet"
 func TestUnitNamesMatchQuadlet(t *testing.T) {
 	if _, err := os.Stat(quadletBin); err != nil {
 		t.Skipf("%s not available: %v", quadletBin, err)
+	}
+	// the tree uses .build/.artifact files and 5.8 naming rules; older generators
+	// (e.g. podman 4.9 on CI runners) would fail for reasons unrelated to svcman
+	ver, err := exec.Command(quadletBin, "-version").Output() //nolint:gosec // fixed binary path, test only
+	if err != nil {
+		t.Skipf("%s -version: %v", quadletBin, err)
+	}
+	var major, minor int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(ver)), "%d.%d", &major, &minor); err != nil ||
+		major < 5 || (major == 5 && minor < 8) {
+		t.Skipf("quadlet %q is older than 5.8", strings.TrimSpace(string(ver)))
 	}
 	tree := Tree{
 		"plain.container":     []byte("[Container]\nImage=docker.io/library/alpine:3\n"),

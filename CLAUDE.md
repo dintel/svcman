@@ -12,7 +12,7 @@ make test                  # go test ./...
 make lint                  # golangci-lint run ./...  (default linters, no config file)
 go test -race ./...        # run before committing; the daemon/server/gitsync tests are concurrent
 go test ./internal/reconcile -run 'TestApplyFaultsConverge/commit_change/after_write_1' -v   # single test / subtest
-go test ./internal/quadlet -run TestUnitNamesMatchQuadlet -v   # unit names vs podman's generator (skips without quadlet)
+go test ./internal/quadlet -run TestUnitNamesMatchQuadlet -v   # unit names vs podman's generator (skips without quadlet 5.8+)
 ```
 
 ## Hard constraints
@@ -71,5 +71,7 @@ Packages, in dependency order:
 - `Worker` takes injectable plan/apply funcs and a `Syncer` interface for state-transition tests.
 
 ## Packaging
+
+Releases: pushing a `v*` tag runs `.github/workflows/release.yml` (tests, `make package` for amd64/arm64, `gh release create` with the archives, `dist/install.sh` and `SHA256SUMS`). `.github/workflows/ci.yml` runs vet, `go test -race`, the os/exec grep, build and golangci-lint v1.64.8 on PRs and `main`. The module path is `github.com/dintel/svcman` (must match the GitHub repo for `go install` in `dist/validate.yml`).
 
 `dist/svcman.service` (Type=notify, `ProtectSystem=strict`, `ProtectHome=yes`; `StateDirectory=svcman` (`StateDirectoryMode=0700`) and `ConfigurationDirectory=containers/systemd` (0755) make those dirs writable), `dist/config.example.yaml` (loaded and validated by `internal/config/example_test.go` — keep them in sync), `dist/validate.yml` (CI example for the managed repo). Changing `target_dir`/`state_dir` defaults requires matching unit-file changes.

@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: vet
+        run: go vet ./...
+
+      - name: test
+        run: go test -race ./...
+
+      - name: no os/exec outside the opt-in quadlet test
+        run: |
+          hits=$(grep -rln '"os/exec"' --include='*.go' . | grep -v '^./internal/quadlet/quadlet_dryrun_test.go$' || true)
+          if [ -n "$hits" ]; then echo "os/exec imported in: $hits"; exit 1; fi
+
+      - name: build
+        run: make build
+
+      - uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.8

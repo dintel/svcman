@@ -1,0 +1,40 @@
+# Push a tag like v0.1.0 to publish a GitHub release with linux amd64/arm64 archives,
+# SHA256SUMS and install.sh.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: test
+        run: go test -race ./...
+
+      - name: package
+        run: |
+          for arch in amd64 arm64; do
+            make package GOARCH=$arch VERSION=${GITHUB_REF_NAME}
+          done
+          cp dist/install.sh build/
+          cd build && sha256sum svcman_linux_*.tar.gz install.sh > SHA256SUMS
+
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            build/svcman_linux_*.tar.gz build/install.sh build/SHA256SUMS
