@@ -27,6 +27,7 @@ type testHost struct {
 	mgr      systemd.Manager
 	old      quadlet.Tree
 	pending  []string
+	stops    []string // pending stops
 	failed   []string
 	events   *[]string
 }
@@ -72,18 +73,19 @@ func (h *testHost) reconcile(newTree quadlet.Tree, fault func(faultPoint, int) e
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	p, err := MakePlan(h.old, newTree, m, hv, PlanState{PendingRestarts: h.pending, FailedUnits: h.failed})
+	p, err := MakePlan(h.old, newTree, m, hv,
+		PlanState{PendingRestarts: h.pending, PendingStops: h.stops, FailedUnits: h.failed})
 	if err != nil {
 		return nil, Result{Err: err}
 	}
 	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr, fault: fault}
-	res := a.Apply(context.Background(), p, m, func(r []string) error {
+	res := a.Apply(context.Background(), p, m, func(pn Pending) error {
 		*h.events = append(*h.events, "pending")
-		h.pending = slices.Clone(r)
+		h.pending, h.stops = slices.Clone(pn.Restarts), slices.Clone(pn.Stops)
 		return nil
 	})
 	if KindOf(res.Err) == KindNone {
-		h.old, h.pending, h.failed = newTree, nil, nil
+		h.old, h.pending, h.stops, h.failed = newTree, nil, nil, nil
 		for u := range res.UnitErrors {
 			h.failed = append(h.failed, u)
 		}
@@ -175,18 +177,18 @@ func TestApplyCallOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := a.Apply(context.Background(), p, m, func(r []string) error {
+	res := a.Apply(context.Background(), p, m, func(pn Pending) error {
 		*h.events = append(*h.events, "pending")
 		diskAtPending = readFile(t, filepath.Join(h.target, "web/a.container"))
-		if !slices.Equal(r, []string{"a.service"}) {
-			t.Errorf("pending = %v", r)
+		if !slices.Equal(pn.Restarts, []string{"a.service"}) || !slices.Equal(pn.Stops, []string{"b.service"}) {
+			t.Errorf("pending = %+v", pn)
 		}
 		return nil
 	})
 	if KindOf(res.Err) != KindNone || res.Err != nil {
 		t.Fatalf("apply: %v", res.Err)
 	}
-	if want := []string{"stop", "pending", "reload", "start"}; !slices.Equal(*h.events, want) {
+	if want := []string{"pending", "stop", "reload", "start"}; !slices.Equal(*h.events, want) {
 		t.Fatalf("events = %v, want %v", *h.events, want)
 	}
 	if diskAtPending != ctrA || diskAtReload != ctrA2 {
@@ -287,9 +289,12 @@ func TestApplyPartialWrite(t *testing.T) {
 func TestApplyFaultsConverge(t *testing.T) {
 	base := tree("a.container", ctrA, "b.container", ctrB, "c.container", ctrC)
 	type scenario struct {
-		name     string
-		prepare  func(h *testHost) // runs after base is applied
-		next     quadlet.Tree
+		name    string
+		prepare func(h *testHost) // runs after base is applied
+		next    quadlet.Tree      // the tree whose apply is interrupted
+		// rerun is the tree of the run after the fault, when the head moved in between;
+		// next when nil
+		rerun    quadlet.Tree
 		restarts []string // must be restarted by the time the host converges
 		starts   []string
 	}
@@ -310,12 +315,29 @@ func TestApplyFaultsConverge(t *testing.T) {
 			next:     base,
 			restarts: []string{"b.service"},
 		},
+		{
+			name:  "head reverted after delete",
+			next:  tree("a.container", ctrA2),
+			rerun: base,
+		},
+		{
+			name:  "head reverted after rename",
+			next:  tree("a.container", ctrA, "b.container", ctrB, "c.container", ctrC+"ServiceName=cnew\n"),
+			rerun: base,
+		},
+		{
+			name:     "head moves on after delete",
+			next:     tree("a.container", ctrA2),
+			rerun:    tree("a.container", ctrA2, "b.container", ctrB),
+			restarts: []string{"a.service"},
+		},
 	}
 	faults := []struct {
 		name string
 		fp   faultPoint
 		n    int
 	}{
+		{"after stop", faultAfterStop, 0},
 		{"after write 1", faultAfterWrite, 1},
 		{"after write 2", faultAfterWrite, 2},
 		{"after delete 1", faultAfterDelete, 1},
@@ -349,32 +371,36 @@ func TestApplyFaultsConverge(t *testing.T) {
 					t.Fatal("errKind none after a fault")
 				}
 
+				final := sc.next
+				if sc.rerun != nil {
+					final = sc.rerun
+				}
 				h.fake.Reset()
-				_, res = h.reconcile(sc.next, nil)
+				_, res = h.reconcile(final, nil)
 				if KindOf(res.Err) != KindNone {
 					t.Fatalf("rerun: %v", res.Err)
 				}
-				h.assertConverged(sc.next)
+				h.assertConverged(final)
 				calls := h.fake.Calls()
-				last := calls[len(calls)-1]
-				if last.Op != systemd.OpStartOrRestart {
-					t.Fatalf("calls = %+v", calls)
+				for _, u := range append(slices.Clone(sc.restarts), sc.starts...) {
+					if !h.fake.Current(u) {
+						t.Errorf("%s doesn't run the current config: calls %+v", u, calls)
+					}
 				}
 				for _, u := range sc.restarts {
-					if !slices.Contains(last.Restart, u) {
+					if last := calls[len(calls)-1]; !slices.Contains(last.Restart, u) {
 						t.Errorf("%s not restarted on rerun: %+v", u, last)
 					}
 				}
-				for _, u := range sc.starts {
-					if !slices.Contains(last.Units, u) && !slices.Contains(last.Restart, u) {
-						t.Errorf("%s not started on rerun: %+v", u, last)
-					}
+				// every unit of the final tree runs, and nothing else
+				if got, want := h.fake.ActiveUnits(), quadlet.Validate(final).UnitList(); !slices.Equal(got, want) {
+					t.Errorf("active units = %v, want %v (calls %+v)", got, want, calls)
 				}
-				if ops := opsOf(calls); !slices.Contains(ops, systemd.OpReload) {
+				if ops := opsOf(calls); len(sc.restarts)+len(sc.starts) > 0 && !slices.Contains(ops, systemd.OpReload) {
 					t.Errorf("no reload before restarting on rerun: %v", ops)
 				}
-				if h.pending != nil {
-					t.Errorf("pending = %v after convergence", h.pending)
+				if h.pending != nil || h.stops != nil {
+					t.Errorf("pending restarts %v, stops %v after convergence", h.pending, h.stops)
 				}
 			})
 		}
@@ -448,8 +474,30 @@ func TestApplyPerUnitFailure(t *testing.T) {
 	delete(h.fake.UnitErrors, "a.service")
 	h.fake.Reset()
 	res = h.mustApply(tree("a.container", ctrA, "b.container", ctrB))
-	if !slices.Equal(res.Started, []string{"a.service"}) || len(res.UnitErrors) != 0 {
+	if !slices.Equal(res.Restarted, []string{"a.service"}) || len(res.Started) != 0 || len(res.UnitErrors) != 0 {
 		t.Fatalf("retry result = %+v", res)
+	}
+	if !h.fake.Current("a.service") || !h.fake.Active("b.service") {
+		t.Fatalf("active = %v", h.fake.ActiveUnits())
+	}
+}
+
+// A unit whose restart failed may still run its old config: the retry must restart it,
+// since a start of an active unit is a no-op.
+func TestApplyFailedRestartRetriedAsRestart(t *testing.T) {
+	h := newTestHost(t)
+	h.mustApply(tree("a.container", ctrA))
+	h.fake.UnitErrors["a.service"] = errors.New("restart failed")
+	res := h.mustApply(tree("a.container", ctrA2))
+	if res.UnitErrors["a.service"] == "" || !h.fake.Active("a.service") || h.fake.Current("a.service") {
+		t.Fatalf("result = %+v, a active=%v current=%v", res, h.fake.Active("a.service"), h.fake.Current("a.service"))
+	}
+
+	delete(h.fake.UnitErrors, "a.service")
+	h.fake.Reset()
+	res = h.mustApply(tree("a.container", ctrA2))
+	if !slices.Equal(res.Restarted, []string{"a.service"}) || !h.fake.Current("a.service") {
+		t.Fatalf("retry result = %+v, calls = %+v", res, h.fake.Calls())
 	}
 }
 
@@ -519,7 +567,7 @@ func TestApplyNothingToDo(t *testing.T) {
 	m.Files["a.container"] = FileEntry{SHA256: Hash([]byte(ctrA)), Units: []string{"old.service"}}
 	p := &Plan{Files: base, Manifest: manifestOf(base)}
 	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr}
-	if res := a.Apply(context.Background(), p, m, func([]string) error { return nil }); KindOf(res.Err) != KindNone {
+	if res := a.Apply(context.Background(), p, m, func(Pending) error { return nil }); KindOf(res.Err) != KindNone {
 		t.Fatalf("apply: %v", res.Err)
 	}
 	h.assertConverged(base)
@@ -546,7 +594,7 @@ func TestApplySavePendingFailure(t *testing.T) {
 	p := &Plan{Files: tree("a.container", ctrA), Manifest: manifestOf(tree("a.container", ctrA)),
 		Writes: []string{"a.container"}, Starts: []string{"a.service"}, Reload: true}
 	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr}
-	res := a.Apply(context.Background(), p, NewManifest(), func([]string) error { return errors.New("disk full") })
+	res := a.Apply(context.Background(), p, NewManifest(), func(Pending) error { return errors.New("disk full") })
 	if KindOf(res.Err) != KindHost {
 		t.Fatalf("errKind = %s", KindOf(res.Err))
 	}
@@ -626,4 +674,35 @@ func readFile(t *testing.T, p string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// A unit stopped by an apply that then fails must be brought back when the head changes
+// before the retry, e.g. when the operator reverts the commit that removed it.
+func TestApplyStoppedUnitRestoredAfterHeadChange(t *testing.T) {
+	h := newTestHost(t)
+	base := tree("a.container", ctrA, "b.container", ctrB, "c.container", ctrC)
+	h.mustApply(base)
+	h.fake.UnitErrors["c.service"] = errors.New("stop failed")
+	h.fake.Reset()
+
+	// removes b and c: b stops, c doesn't, so the apply fails with b already down
+	_, res := h.reconcile(tree("a.container", ctrA), nil)
+	if KindOf(res.Err) != KindHost {
+		t.Fatalf("errKind = %s (%v), want host", KindOf(res.Err), res.Err)
+	}
+	if h.fake.Active("b.service") || !h.fake.Active("c.service") {
+		t.Fatalf("active = %v, want b stopped and c running", h.fake.ActiveUnits())
+	}
+
+	// the removal is reverted before the retry
+	delete(h.fake.UnitErrors, "c.service")
+	h.fake.Reset()
+	_, res = h.reconcile(base, nil)
+	if KindOf(res.Err) != KindNone {
+		t.Fatalf("rerun: %v", res.Err)
+	}
+	h.assertConverged(base)
+	if got := h.fake.ActiveUnits(); !slices.Equal(got, []string{"a.service", "b.service", "c.service"}) {
+		t.Fatalf("active = %v after the revert, want every unit of the tree running", got)
+	}
 }

@@ -27,7 +27,7 @@ type State struct {
 	// LastAppliedSHA is the last commit whose apply completed.
 	LastAppliedSHA string `json:"last_applied_sha,omitempty"`
 	// RejectedSHA is a head commit that failed validation; it's skipped (drift correction
-	// only) until the head moves or svcman's version changes.
+	// only) until the head moves, svcman's version changes or the daemon restarts.
 	RejectedSHA string `json:"rejected_sha,omitempty"`
 	// RejectedByVersion is the svcman version that rejected RejectedSHA.
 	RejectedByVersion string `json:"rejected_by_version,omitempty"`
@@ -35,7 +35,10 @@ type State struct {
 	RejectedReason string `json:"rejected_reason,omitempty"`
 	// PendingRestarts were planned by an apply that hasn't completed yet.
 	PendingRestarts []string `json:"pending_restarts,omitempty"`
-	// UnitErrors maps a unit to the error of its last stop, start or restart.
+	// PendingStops were stopped, or about to be stopped, by an apply that hasn't completed
+	// yet; those still in the target tree are restarted by the next apply.
+	PendingStops []string `json:"pending_stops,omitempty"`
+	// UnitErrors maps a unit to the error of its last start or restart.
 	UnitErrors map[string]string `json:"unit_errors,omitempty"`
 	// Warnings from the last plan, as display strings.
 	Warnings        []string  `json:"warnings,omitempty"`
@@ -78,6 +81,7 @@ func (s *State) Save(path string) error {
 func (s *State) PlanState() reconcile.PlanState {
 	return reconcile.PlanState{
 		PendingRestarts: append([]string(nil), s.PendingRestarts...),
+		PendingStops:    append([]string(nil), s.PendingStops...),
 		FailedUnits:     slices.Sorted(maps.Keys(s.UnitErrors)),
 	}
 }
@@ -107,6 +111,9 @@ func Format(w io.Writer, s *State, now time.Time) error {
 	}
 	if len(s.PendingRestarts) > 0 {
 		field("pending restarts", strings.Join(s.PendingRestarts, " "))
+	}
+	if len(s.PendingStops) > 0 {
+		field("pending stops", strings.Join(s.PendingStops, " "))
 	}
 	if len(s.UnitErrors) > 0 {
 		fmt.Fprintf(&b, "unit errors (%d):\n", len(s.UnitErrors))

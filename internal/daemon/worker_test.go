@@ -152,10 +152,10 @@ func newHarness(t *testing.T, st *state.State, version string) *harness {
 		return &reconcile.Plan{Files: newTree, Restarts: []string{"r.service"}}, reconcile.NewManifest(), nil
 	}
 	w.apply = func(_ context.Context, p *reconcile.Plan, _ *reconcile.Manifest,
-		savePending func([]string) error) reconcile.Result {
+		savePending func(reconcile.Pending) error) reconcile.Result {
 		sha := h.shaOf(p.Files)
 		h.applied = append(h.applied, sha)
-		if err := savePending(p.Restarts); err != nil {
+		if err := savePending(reconcile.Pending{Stops: p.PendingStops, Restarts: p.Restarts}); err != nil {
 			return reconcile.Result{Err: err}
 		}
 		if h.applyRes != nil {
@@ -296,6 +296,86 @@ func TestVersionChangeRechecksRejectedHead(t *testing.T) {
 	}
 }
 
+// A restart re-checks a rejected head once: the rejection may have come from the config
+// (e.g. a wrong repo.path) rather than the commit.
+func TestRestartRechecksRejectedHead(t *testing.T) {
+	rejected := &state.State{LastAppliedSHA: shaA, RejectedSHA: shaB, RejectedByVersion: "v1",
+		RejectedReason: "path not found"}
+	h := newHarness(t, rejected, "v1")
+	h.sync.trees[shaA] = treeOf("a.container")
+	h.sync.trees[shaB] = treeOf("b.container") // readable now that the config is fixed
+	h.sync.head = shaB
+	st := h.run()
+	if st.LastAppliedSHA != shaB || st.RejectedSHA != "" || st.RejectedReason != "" {
+		t.Fatalf("state = %+v", st)
+	}
+
+	// still invalid: rejected again once, then drift-only until the next restart
+	h2 := newHarness(t, rejected, "v1")
+	h2.sync.trees[shaA] = treeOf("a.container")
+	h2.sync.trees[shaB] = treeOf("bad.container")
+	h2.sync.head = shaB
+	h2.planErr = badPlan
+	h2.run()
+	st = h2.run()
+	if st.RejectedSHA != shaB || st.LastAppliedSHA != shaA || !strings.Contains(st.RejectedReason, "unsupported key") {
+		t.Fatalf("state = %+v", st)
+	}
+	if len(h2.plans) != 2 || h2.plans[0].new["bad.container"] == nil || h2.plans[1].new["bad.container"] != nil {
+		t.Errorf("plans = %+v, want the head once, then the applied commit", h2.plans)
+	}
+}
+
+// Pending stops are persisted by a failed apply, passed to the next plan, and cleared by
+// a completed one.
+func TestPendingStopsPersisted(t *testing.T) {
+	h := newHarness(t, &state.State{LastAppliedSHA: shaA}, "v1")
+	h.sync.trees[shaA] = treeOf("a.container")
+	h.sync.trees[shaB] = treeOf("b.container")
+	h.sync.head = shaB
+	plan := h.w.plan
+	h.w.plan = func(old, newTree quadlet.Tree, ps reconcile.PlanState) (*reconcile.Plan, *reconcile.Manifest, error) {
+		p, m, err := plan(old, newTree, ps)
+		if p != nil {
+			p.PendingStops = []string{"a.service"}
+		}
+		return p, m, err
+	}
+	h.applyRes = func(string, *reconcile.Plan) reconcile.Result {
+		return reconcile.Result{Err: &reconcile.HostError{Issues: []quadlet.Issue{{File: ".", Msg: "stop failed"}}}}
+	}
+	st := h.run()
+	if !reflect.DeepEqual(st.PendingStops, []string{"a.service"}) {
+		t.Fatalf("pending stops = %v", st.PendingStops)
+	}
+
+	h.applyRes = nil
+	st = h.run()
+	if got := h.plans[1].ps.PendingStops; !reflect.DeepEqual(got, []string{"a.service"}) {
+		t.Errorf("pending stops passed to plan = %v", got)
+	}
+	if st.LastAppliedSHA != shaB || len(st.PendingStops) != 0 {
+		t.Errorf("state = %+v", st)
+	}
+}
+
+// A host or transient failure on a new head clears the rejection of an older head.
+func TestStaleRejectionCleared(t *testing.T) {
+	h := newHarness(t, &state.State{LastAppliedSHA: shaA, RejectedSHA: shaB, RejectedByVersion: "v1",
+		RejectedReason: "bad"}, "v1")
+	h.sync.trees[shaA] = treeOf("a.container")
+	h.sync.trees[shaC] = treeOf("c.container")
+	h.sync.head = shaC
+	h.planErr = func(quadlet.Tree) error {
+		return &reconcile.HostError{Issues: []quadlet.Issue{{File: "c.container", Msg: "exists on the host"}}}
+	}
+	st := h.run()
+	if st.RejectedSHA != "" || st.RejectedByVersion != "" || st.RejectedReason != "" ||
+		!strings.Contains(st.LastError, "host conflict") {
+		t.Errorf("state = %+v", st)
+	}
+}
+
 func TestFailedUnitsRetried(t *testing.T) {
 	h := newHarness(t, nil, "v1")
 	h.sync.trees[shaA] = treeOf("a.container")
@@ -416,6 +496,7 @@ func TestTargetTreeErrors(t *testing.T) {
 	t.Run("drift-only with an applied commit that is now invalid is an error", func(t *testing.T) {
 		h := newHarness(t, &state.State{LastAppliedSHA: shaA, RejectedSHA: shaB, RejectedByVersion: "v1",
 			RejectedReason: "bad"}, "v1")
+		h.w.rechecked = true // as after the first run since start
 		h.sync.head = shaB
 		h.sync.fileErr[shaA] = &gitsync.CommitError{Issues: []quadlet.Issue{{File: "system", Msg: "path not found in commit"}}}
 		st := h.run()
@@ -440,6 +521,7 @@ func TestTargetTreeErrors(t *testing.T) {
 	t.Run("drift-only with invalid applied tree is an error", func(t *testing.T) {
 		h := newHarness(t, &state.State{LastAppliedSHA: shaA, RejectedSHA: shaB, RejectedByVersion: "v1",
 			RejectedReason: "bad"}, "v1")
+		h.w.rechecked = true // as after the first run since start
 		h.sync.trees[shaA] = treeOf("bad.container")
 		h.sync.head = shaB
 		h.planErr = badPlan

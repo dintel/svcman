@@ -6,7 +6,7 @@ Podman services drift on hosts, and hand-made changes leave no history. With svc
 
 - Triggers: polling (default every 60s) plus an optional HMAC-verified webhook. A single worker serializes reconciles and coalesces triggers that arrive while one is running.
 - Pure Go, no external tools: go-git (bare clone) for fetching, D-Bus for systemd unit control, sd_notify for status. It never shells out to `git`, `systemctl` or `podman`.
-- Only a restricted subset of quadlet is accepted (see [Supported quadlet subset](#supported-quadlet-subset)), so svcman can always predict unit names. Anything outside it fails validation, on the host and in CI.
+- Only a restricted subset of quadlet is accepted (see [Supported quadlet subset](#supported-quadlet-subset)), so svcman can predict the unit names podman's generator produces. Anything outside it fails validation, on the host and in CI.
 
 ## How it works
 
@@ -14,9 +14,10 @@ Podman services drift on hosts, and hand-made changes leave no history. With svc
 push to main → poll or webhook
   → fetch (bare clone, forced refspec, 2m timeout)
   → validate the commit and compute a plan against the last applied commit
+  → persist the units about to be stopped and restarted (state.json)
   → stop units that disappeared
   → delete/write files in target_dir (atomic writes)
-  → systemctl daemon-reload (if anything changed)
+  → systemctl daemon-reload (if anything changed, a file was adopted or a failed unit is retried)
   → start new units, restart affected units
   → record the applied commit in state.json, report via sd_notify STATUS
 ```
@@ -25,9 +26,9 @@ Each file in the repo is owned by svcman once written; ownership is tracked in `
 
 Every run also corrects drift: an owned file that was edited or deleted on the host is rewritten, and its unit restarted.
 
-A commit that fails validation is **rejected** and not retried until a new commit arrives (or svcman is upgraded). Drift correction against the last applied commit keeps running meanwhile. Host problems (a file collision, a failed daemon-reload, a network error) are **retried** on every run.
+A commit that fails validation is **rejected** and not retried until a new commit arrives, svcman is upgraded, or the daemon restarts (it re-checks a rejected head once after every start, since the cause may have been the config, e.g. a wrong `repo.path`). Drift correction against the last applied commit keeps running meanwhile. Host problems (a file collision, a failed daemon-reload, a network error) are **retried** on every run.
 
-svcman is crash-safe: the applied commit only advances after the start/restart phase completes, and pending restarts are persisted before files are touched, so a crash at any point is converged on the next run.
+svcman is crash-safe: the applied commit only advances after the start/restart phase completes, and the units to stop and restart are persisted (`pending_stops`, `pending_restarts` in `state.json`) before any unit or file is touched. A crash or failed apply at any point is converged on the next run, even if `main` has moved in between: a unit stopped by the interrupted apply that is still in the new tree is started again.
 
 ## Managed repo layout
 
@@ -58,13 +59,14 @@ What a change restarts:
 | type-wide drop-in `container.d/*.conf` | every unit of that type |
 | support file (kube YAML, Containerfile, config) | every unit in the nearest directory (itself or an ancestor) that contains quadlet files |
 
-Unit names follow quadlet: `foo.container` and `foo.kube` → `foo.service`; `foo.volume` → `foo-volume.service`, and likewise for `.network`, `.pod`, `.build`, `.image` and `.artifact`. `ServiceName=` in the base file overrides the name.
+Unit names follow quadlet: `foo.container` and `foo.kube` → `foo.service`; `foo.volume` → `foo-volume.service`, and likewise for `.network`, `.pod`, `.build`, `.image` and `.artifact`. `ServiceName=` in the base file's type section (`[Container]`, `[Volume]`, …) overrides the name: quadlet appends `.service` to the value as it is (`ServiceName=web` → `web.service`, `ServiceName=web.service` → `web.service.service`), and the last `ServiceName=` wins.
 
 ## Supported quadlet subset
 
 Enforced by `svcman validate` and by the daemon:
 
 - unit name comes from the base filename, optionally overridden by `ServiceName=` in the base file only
+- a `ServiceName=` value is non-empty, made only of ASCII letters, digits and `:_.-` (no quotes, escapes, spaces, `/` or `@`), and on a single line (no `\` continuation)
 - no `ServiceName=` in drop-ins
 - base filenames are unique across the whole tree, even in different subdirectories (quadlet silently drops duplicates)
 - drop-in `(dir name, .conf filename)` pairs are unique (quadlet masks duplicates)
@@ -73,6 +75,9 @@ Enforced by `svcman validate` and by the daemon:
 - every quadlet file has its type section (`[Container]`, `[Volume]`, …) and parses
 - no two files resolve to the same unit name
 - no symlinks or submodules
+- no top-level `users/` directory (under `/etc/containers/systemd` it's podman's search path for rootless users' quadlets)
+- no file or directory name ending in `.svcman-tmp` (reserved for svcman's temp files)
+- each file at most 8 MiB, and all files under `repo.path` at most 64 MiB together (checked by the daemon only)
 
 A prefix drop-in that matches no unit is a warning. Podman's quadlet generator remains the real validator for everything else (see [Operations](#operations)).
 
@@ -110,7 +115,7 @@ A prefix drop-in that matches no unit is a warning. Podman's quadlet generator r
    systemctl status svcman      # STATUS shows e.g. "applied abc1234", or "applied abc1234 (1 unit error)"
    ```
 
-The unit creates `/var/lib/svcman` (`StateDirectory=`) and `/etc/containers/systemd` (`ConfigurationDirectory=`), and hardens the service with `ProtectSystem=strict`.
+The unit creates `/var/lib/svcman` (`StateDirectory=`, mode 0700: it holds a clone of the private repo) and `/etc/containers/systemd` (`ConfigurationDirectory=`, mode 0755), and hardens the service with `ProtectSystem=strict`.
 
 ## Configuration
 
@@ -128,7 +133,7 @@ The unit creates `/var/lib/svcman` (`StateDirectory=`) and `/etc/containers/syst
 | `webhook.listen` | (off) | e.g. `127.0.0.1:8080` |
 | `webhook.secret_file` | | HMAC secret; required when `listen` is set |
 | `target_dir` | `/etc/containers/systemd` | absolute. Changing it requires editing `ConfigurationDirectory=` in the unit |
-| `state_dir` | `/var/lib/svcman` | absolute; holds `repo.git`, `known_hosts`, `manifest.json`, `state.json`. Changing it requires editing `StateDirectory=` (or adding the path to `ReadWritePaths=`) in the unit |
+| `state_dir` | `/var/lib/svcman` | absolute; holds `repo.git`, `known_hosts`, `manifest.json`, `state.json`. Created with mode 0700. Changing it requires editing `StateDirectory=` (or adding the path to `ReadWritePaths=`) in the unit |
 
 svcman warns (but starts) if the config or a secret file is group- or world-readable, or lives under `/root` or `/home`.
 
@@ -162,7 +167,7 @@ svcman version                     print the version (also --version, -version)
 svcman status
 ```
 
-prints the last reconcile state from `state.json`: last applied commit, last attempt and success times, last error, a rejected commit and its reason, pending restarts, per-unit errors and warnings. The same summary is in the `STATUS=` line of `systemctl status svcman`, and details are in `journalctl -u svcman`.
+prints the last reconcile state from `state.json`: last applied commit, last attempt and success times, last error, a rejected commit and its reason, pending restarts and stops (left by an apply that didn't complete), per-unit errors and warnings. `state.json` is rewritten on every run, since it records the time of the last attempt. The same summary is in the `STATUS=` line of `systemctl status svcman`, and details are in `journalctl -u svcman`.
 
 ## Webhook
 
@@ -198,27 +203,33 @@ A valid signature returns 202 and triggers a sync; a bad or missing one returns 
 
 ## Operations
 
-- **Failed units are retried on every run.** A unit that fails to start or restart is recorded as a unit error (shown in `svcman status`) and started again on the next poll. Quadlet generator errors show up the same way, as "unit not found"; the generator's own message is in the journal (`journalctl -b | grep quadlet`).
+- **Failed units are retried on every run.** A unit that fails to start or restart is recorded as a unit error (shown in `svcman status`) and restarted on the next poll, after a daemon-reload (a restart, not a start: a unit whose restart failed may still be running its old config, and starting an active unit does nothing). Quadlet generator errors show up the same way, as "unit not found"; the generator's own message is in the journal (`journalctl -b | grep quadlet`).
+- **systemd over D-Bus.** If the D-Bus connection drops (e.g. dbus-broker restarts), svcman reconnects on the next systemd call; a failed reconnect fails that run and is retried on the next one. svcman waits at most 30 minutes for the jobs of one stop or start/restart batch (systemd's own job timeouts normally end them much sooner); units whose job hasn't finished by then are recorded as unit errors and retried.
 - **A unit that won't stop blocks the apply.** When a removed or renamed unit fails to stop, svcman keeps its file (deleting it would leave the service running without a unit), reports a host conflict and retries the stop on every run.
-- **Unowned files on the host.** Files in `target_dir` that svcman didn't write are left alone. An unowned drop-in that applies to a managed unit is shown as a warning. It blocks applying (retried every run) if it sets `ServiceName=`, or if an unowned quadlet file collides with a managed one by base filename or unit name. A new repo file that already exists on disk with different content also blocks until it's removed; identical content is adopted.
+- **Unowned files on the host.** Files in `target_dir` that svcman didn't write are left alone. An unowned drop-in that applies to a managed unit is shown as a warning. It blocks applying (retried every run) if it sets `ServiceName=` or has the same drop-in directory and file name as a managed drop-in (quadlet would use only one), or if an unowned quadlet file collides with a managed one by base filename or unit name. A new repo file that already exists on disk with different content also blocks until it's removed; identical content is adopted (and followed by a daemon-reload, in case it was copied in without one).
+- **Other quadlet directories aren't checked.** Only `target_dir` is scanned for collisions. Quadlet files in `/run/containers/systemd` take precedence over `/etc/containers/systemd`, and files there or in `/usr/share/containers/systemd` can shadow or collide with managed units; keep those directories free of anything with the same names.
 - **Removing every service.** A commit that would leave zero units while svcman manages some is rejected, as a guard against an accidental mass deletion. To remove everything on purpose, commit a `.svcman-allow-empty` file at the top of `repo.path`.
-- **Lost state.** If `state.json` is lost, or the last applied commit is gone after a force-push, svcman restarts every managed unit on the next run, since it can't tell what changed.
-- **Rejected commit.** `svcman status` shows the rejected commit and the reason. Push a fix; svcman picks it up on the next poll.
+- **Lost state.** If `state.json` is lost, or the last applied commit is no longer in the clone (svcman re-clones when `repo.url` changes or the clone is corrupt; a force-push alone doesn't remove it), svcman restarts every managed unit on the next run, since it can't tell what changed.
+- **Rejected commit.** `svcman status` shows the rejected commit and the reason. Push a fix; svcman picks it up on the next poll. If the rejection came from the config (e.g. `repo.path` not found), fix the config and restart svcman: it re-checks the rejected commit once after every start.
 
 ## Limitations
 
 - Templates (`foo@.container`) aren't supported.
-- Restarting a `.volume` or `.network` unit doesn't recreate the volume or network, and doesn't restart the containers that depend on it.
+- Restarting a `.volume` or `.network` unit doesn't recreate the volume or network, so most changes to them don't take effect until the volume or network is removed by hand. Containers that use it are restarted too: quadlet makes them `Requires=` and `After=` its service.
 - A support-file change restarts every unit in the nearest quadlet directory, hence one app per subdirectory.
 - Image updates under the same tag aren't detected. Use `AutoUpdate=registry` with `podman-auto-update.timer`.
 - Units without an `[Install]` section are started now but not at boot.
+- There's no opt-out of starts and restarts: every newly deployed unit is started and every changed one restarted, including a oneshot service meant to be run only by a timer.
+- Files are written with mode 0644 and directories with 0755; executable bits in git are dropped (e.g. a script in a build context; set the mode in the Containerfile instead).
 - `.timer` and `.socket` units can't be managed from this directory (quadlet doesn't generate them).
-- Changing `target_dir` or `repo.path` leaves the files svcman wrote at the old location behind.
+- Changing `target_dir` leaves the files svcman wrote at the old location behind. Changing `repo.path` mirrors the new directory: managed files that aren't in it are deleted and their units stopped, as with any commit that removes them.
 
 ## Development
 
 ```sh
 make test    # go test ./... (no git binary, root or systemd needed)
+             # TestUnitNamesMatchQuadlet also checks unit names against podman's
+             # generator (quadlet -dryrun) when /usr/libexec/podman/quadlet exists
 make lint    # golangci-lint
 make build   # static binary in bin/svcman, version from git describe
 ```

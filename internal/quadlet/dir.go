@@ -74,6 +74,10 @@ func ReadDir(dir string) (Tree, []Issue, error) {
 	return tree, issues, nil
 }
 
+// TempSuffix ends the name of every temp file svcman creates in target_dir. Repo files
+// can't use it: they'd be removed as stale temp files on every daemon start.
+const TempSuffix = ".svcman-tmp"
+
 // CheckName returns why a file or directory name can't be mirrored to target_dir, or ""
 // if it can. git itself never creates such names in a commit, but a crafted tree object can
 // hold them and they would let a path escape the target dir; a working tree can hold a
@@ -84,6 +88,8 @@ func CheckName(name string) string {
 		return fmt.Sprintf("invalid file name %q", name)
 	case strings.ContainsAny(name, "/\\\x00"):
 		return fmt.Sprintf("file name %q contains a path separator or NUL", name)
+	case strings.HasSuffix(name, TempSuffix):
+		return fmt.Sprintf("file name %q ends in %s, reserved for svcman's temp files", name, TempSuffix)
 	}
 	return ""
 }

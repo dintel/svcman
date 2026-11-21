@@ -10,8 +10,10 @@ ExecStart=/usr/local/bin/svcman run
 Restart=on-failure
 RestartSec=5s
 
-# /var/lib/svcman: bare clone, known_hosts and state.json
+# /var/lib/svcman: bare clone of the (private) repo, known_hosts, manifest.json and
+# state.json. Root only; the mode is reset to 0700 on every start.
 StateDirectory=svcman
+StateDirectoryMode=0700
 
 # target_dir. Creates /etc/containers/systemd (and parents) if missing and keeps it
 # writable under ProtectSystem=strict. The mode is reset to 0755 on every start.

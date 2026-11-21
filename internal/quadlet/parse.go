@@ -20,6 +20,8 @@ type Entry struct {
 	Key   string
 	Value string
 	Line  int // line the assignment starts on
+	// Continued is set when the assignment spans lines joined by a trailing backslash.
+	Continued bool
 }
 
 // Section is a [Name] section with its entries in file order. Repeated keys are kept.
@@ -60,6 +62,22 @@ func (u *Unit) Lookup(section, key string) (Entry, bool) {
 		}
 	}
 	return res, found
+}
+
+// Entries returns every entry with the given key in the named section(s), in file order.
+func (u *Unit) Entries(section, key string) []Entry {
+	var res []Entry
+	for _, s := range u.Sections {
+		if s.Name != section {
+			continue
+		}
+		for _, e := range s.Entries {
+			if e.Key == key {
+				res = append(res, e)
+			}
+		}
+	}
+	return res
 }
 
 // FindKey returns every entry with the given key in any section.
@@ -103,6 +121,7 @@ func Parse(file string, data []byte) (*Unit, error) {
 		}
 
 		// join continuation lines
+		continued := strings.HasSuffix(line, "\\")
 		for strings.HasSuffix(line, "\\") {
 			line = strings.TrimSuffix(line, "\\")
 			next, ok := nextContinuation(lines, &i)
@@ -123,7 +142,8 @@ func Parse(file string, data []byte) (*Unit, error) {
 		if cur == nil {
 			return nil, &ParseError{File: file, Line: lineNo, Msg: "assignment outside of any section"}
 		}
-		cur.Entries = append(cur.Entries, Entry{Key: key, Value: strings.TrimSpace(value), Line: lineNo})
+		cur.Entries = append(cur.Entries, Entry{Key: key, Value: strings.TrimSpace(value), Line: lineNo,
+			Continued: continued})
 	}
 	return u, nil
 }

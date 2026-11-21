@@ -47,7 +47,8 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if err := os.MkdirAll(cfg.TargetDir, 0o755); err != nil { //nolint:gosec // quadlet dirs are world-readable
 		return fmt.Errorf("create target dir: %w", err)
 	}
-	if err := os.MkdirAll(cfg.StateDir, 0o755); err != nil { //nolint:gosec // state_dir is world-readable by design
+	// state_dir holds the private repo's clone: root only
+	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
 

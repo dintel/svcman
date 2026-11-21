@@ -41,7 +41,7 @@ func TestParse(t *testing.T) {
 			name: "continuation",
 			in:   "[Container]\nExec=sh -c \\\n  'echo hi' \\\n  more\nImage=x\n",
 			want: []Section{{Name: "Container", Line: 1, Entries: []Entry{
-				{Key: "Exec", Value: "sh -c  'echo hi'  more", Line: 2},
+				{Key: "Exec", Value: "sh -c  'echo hi'  more", Line: 2, Continued: true},
 				{Key: "Image", Value: "x", Line: 5},
 			}}},
 		},
@@ -49,13 +49,13 @@ func TestParse(t *testing.T) {
 			name: "continuation skips comments",
 			in:   "[Container]\nExec=a \\\n# comment\nb\n",
 			want: []Section{{Name: "Container", Line: 1, Entries: []Entry{
-				{Key: "Exec", Value: "a  b", Line: 2},
+				{Key: "Exec", Value: "a  b", Line: 2, Continued: true},
 			}}},
 		},
 		{
 			name: "continuation at eof",
 			in:   "[Container]\nExec=a \\",
-			want: []Section{{Name: "Container", Line: 1, Entries: []Entry{{Key: "Exec", Value: "a", Line: 2}}}},
+			want: []Section{{Name: "Container", Line: 1, Entries: []Entry{{Key: "Exec", Value: "a", Line: 2, Continued: true}}}},
 		},
 		{
 			name: "empty value",

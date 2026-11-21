@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -316,5 +317,78 @@ func TestDBusErrorName(t *testing.T) {
 				t.Fatalf("dbusErrorName = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestFakeUnitState(t *testing.T) {
+	f := NewFake()
+	ctx := context.Background()
+	if _, err := f.StartOrRestart(ctx, []string{"a.service", "b.service"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !f.Active("a.service") || !f.Current("a.service") {
+		t.Fatal("a.service not running after start")
+	}
+
+	// after a reload, a start of an active unit is a no-op and keeps the old config
+	if err := f.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.StartOrRestart(ctx, []string{"a.service"}, []string{"b.service"}); err != nil {
+		t.Fatal(err)
+	}
+	if !f.Active("a.service") || f.Current("a.service") {
+		t.Error("start of an active unit applied the new config")
+	}
+	if !f.Current("b.service") {
+		t.Error("restart didn't apply the new config")
+	}
+
+	// a failed stop leaves the unit running; a failed restart keeps the old config
+	f.UnitErrors["b.service"] = errors.New("boom")
+	if _, err := f.Stop(ctx, []string{"a.service", "b.service"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.Active("a.service") || !f.Active("b.service") {
+		t.Errorf("active = %v", f.ActiveUnits())
+	}
+	_ = f.Reload(ctx)
+	if _, err := f.StartOrRestart(ctx, nil, []string{"b.service"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.Current("b.service") {
+		t.Error("failed restart applied the new config")
+	}
+
+	// a failed reload doesn't change the config generation
+	delete(f.UnitErrors, "b.service")
+	if _, err := f.StartOrRestart(ctx, nil, []string{"b.service"}); err != nil {
+		t.Fatal(err)
+	}
+	f.ReloadErr = errors.New("reload failed")
+	_ = f.Reload(ctx)
+	if !f.Current("b.service") {
+		t.Error("failed reload made b.service stale")
+	}
+	if got := f.ActiveUnits(); !reflect.DeepEqual(got, []string{"b.service"}) {
+		t.Errorf("active units = %v", got)
+	}
+}
+
+func TestDBusRunWaitLimit(t *testing.T) {
+	jobs := []job{
+		{units: []string{"a"}, submit: result("done")},
+		{units: []string{"b", "c"}, submit: never},
+	}
+	start := time.Now()
+	failed, err := (&DBus{jobWait: 20 * time.Millisecond}).run(context.Background(), jobs)
+	if err != nil {
+		t.Fatalf("err = %v, want per-unit errors only", err)
+	}
+	if _, ok := failed["a"]; ok || len(failed) != 2 || !strings.Contains(failed["b"].Error(), "didn't finish within 20ms") {
+		t.Fatalf("failed = %v", failed)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("run took %v despite a 20ms limit", d)
 	}
 }

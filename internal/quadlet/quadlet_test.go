@@ -82,13 +82,16 @@ func TestServiceNameFromBaseFile(t *testing.T) {
 		"web.container":   []byte("[Container]\nImage=x\nServiceName=frontend\n"),
 		"data.volume":     []byte("[Volume]\nServiceName=store\n"),
 		"other.container": []byte("[Container]\nImage=x\n[Service]\nServiceName=ignored\n"),
-		"empty.container": []byte("[Container]\nImage=x\nServiceName=\n"),
+		"last.container":  []byte("[Container]\nImage=x\nServiceName=first\nServiceName=second\n"),
+		"sfx.container":   []byte("[Container]\nImage=x\nServiceName=a:b_c-d.service\n"),
 	}
+	// verified against quadlet 5.8.6 -dryrun; see also TestUnitNamesMatchQuadlet
 	want := map[string]string{
 		"web.container":   "frontend.service",
 		"data.volume":     "store.service",
 		"other.container": "other.service",
-		"empty.container": "empty.service",
+		"last.container":  "second.service",
+		"sfx.container":   "a:b_c-d.service.service",
 	}
 	r := Validate(tree)
 	if len(r.Errors) != 0 {
@@ -96,6 +99,29 @@ func TestServiceNameFromBaseFile(t *testing.T) {
 	}
 	if !reflect.DeepEqual(r.Units, want) {
 		t.Errorf("got %v, want %v", r.Units, want)
+	}
+}
+
+func TestServiceNameRejected(t *testing.T) {
+	tests := []struct {
+		name, body, want string
+	}{
+		{"empty", "ServiceName=\n", "a.container:3: ServiceName= must not be empty"},
+		{"quoted", "ServiceName=\"foo\"\n", "a.container:3: ServiceName=\"\\\"foo\\\"\" must contain only"},
+		{"space", "ServiceName=a b\n", "a.container:3: ServiceName=\"a b\" must contain only"},
+		{"slash", "ServiceName=x/y\n", "a.container:3: ServiceName=\"x/y\" must contain only"},
+		{"escape", "ServiceName=a\\x2db\n", "a.container:3: ServiceName=\"a\\\\x2db\" must contain only"},
+		{"template", "ServiceName=tmpl@inst\n", "a.container:3: templates (@) are not supported in ServiceName="},
+		{"continued", "ServiceName=cont\\\n  inued\n", "a.container:3: ServiceName= must not span continuation lines"},
+		{"continued empty", "ServiceName=\\\nfoo\n", "a.container:3: ServiceName= must not span continuation lines"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := Validate(Tree{"a.container": []byte("[Container]\nImage=x\n" + tt.body)})
+			if len(r.Errors) != 1 || !strings.HasPrefix(r.Errors[0].String(), tt.want) {
+				t.Fatalf("errors = %v, want one starting with %q", r.Errors, tt.want)
+			}
+		})
 	}
 }
 
@@ -311,10 +337,30 @@ func TestIssueString(t *testing.T) {
 	}
 }
 
+func TestRootlessDirRejected(t *testing.T) {
+	r := Validate(Tree{
+		"a.container":           []byte("[Container]\nImage=x\n"),
+		"users/u.container":     []byte("[Container]\nImage=x\n"),
+		"users/1000/notes.txt":  []byte("x"),
+		"web/users/b.container": []byte("[Container]\nImage=x\n"), // only the top level is special
+	})
+	var got []string
+	for _, e := range r.Errors {
+		got = append(got, e.File)
+	}
+	if !reflect.DeepEqual(got, []string{"users/1000/notes.txt", "users/u.container"}) {
+		t.Fatalf("errors = %v", r.Errors)
+	}
+	if _, ok := r.Units["users/u.container"]; ok {
+		t.Error("unit recorded for a file under users/")
+	}
+}
+
 func TestCheckName(t *testing.T) {
 	for name, bad := range map[string]bool{
 		"a.container": false, ".svcman-allow-empty": false, ".gitignore": false,
 		"": true, ".": true, "..": true, ".git": true, ".GIT": true, "a/b": true, "a\\b": true, "a\x00b": true,
+		".a.container.svcman-tmp": true, "notes.svcman-tmp": true, "a.svcman-tmp.conf": false,
 	} {
 		if got := CheckName(name) != ""; got != bad {
 			t.Errorf("CheckName(%q) bad = %v, want %v", name, got, bad)

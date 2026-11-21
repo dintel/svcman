@@ -60,6 +60,7 @@ type faultPoint int
 
 const (
 	faultAfterWrite faultPoint = iota // n is the 1-based number of the write just done
+	faultAfterStop
 	faultAfterDelete
 	faultBeforeReload
 	faultBeforeRestarts
@@ -82,19 +83,25 @@ type Applier struct {
 	fault func(p faultPoint, n int) error
 }
 
+// Pending is what Apply persists before it stops a unit or touches a file, so the next
+// run can finish an interrupted apply even if it plans a different tree.
+type Pending struct {
+	Stops    []string // Plan.PendingStops
+	Restarts []string // Plan.Restarts
+}
+
 // Apply carries out plan p. m is the manifest the plan was computed from.
 //
-// savePending persists the restart set before any file is touched, so restarts survive a
-// crash. The order is: stop, save pending restarts, delete and write files (saving the
-// manifest after each one), reload, start and restart. The reload happens even when the
-// file step failed partway; starts and restarts then don't run.
+// savePending persists the pending stops and restarts before any unit or file is touched,
+// so they survive a crash or a failed apply. The order is: save pending, stop, delete and
+// write files (saving the manifest after each one), reload, start and restart. The reload
+// happens even when the file step failed partway; starts and restarts then don't run.
 //
 // A unit that fails to stop is a host error and nothing else is done: deleting its file
 // would leave it running without a unit, and the next run retries the stop.
 //
 // A plan with nothing to do and an unchanged manifest returns without touching the disk.
-func (a *Applier) Apply(ctx context.Context, p *Plan, m *Manifest,
-	savePending func(restarts []string) error) Result {
+func (a *Applier) Apply(ctx context.Context, p *Plan, m *Manifest, savePending func(Pending) error) Result {
 	res := Result{Warnings: p.Warnings}
 	fail := func(err error) Result {
 		res.Err = err
@@ -104,7 +111,12 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, m *Manifest,
 		return res
 	}
 
-	// 1. stop
+	// 1. pending stops and restarts
+	if err := savePending(Pending{Stops: p.PendingStops, Restarts: p.Restarts}); err != nil {
+		return fail(hostError("save pending units: " + err.Error()))
+	}
+
+	// 2. stop
 	if len(p.Stops) > 0 {
 		failed, err := a.Systemd.Stop(ctx, p.Stops)
 		res.Stopped = res.recordUnits(p.Stops, failed)
@@ -118,11 +130,9 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, m *Manifest,
 			}
 			return fail(hostError(msgs...))
 		}
-	}
-
-	// 2. pending restarts
-	if err := savePending(p.Restarts); err != nil {
-		return fail(hostError("save pending restarts: " + err.Error()))
+		if err := a.inject(faultAfterStop, 0); err != nil {
+			return fail(err)
+		}
 	}
 
 	// 3. files

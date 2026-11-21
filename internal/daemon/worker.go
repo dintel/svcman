@@ -56,6 +56,7 @@ type Options struct {
 	// RepoPath is the directory inside the repo that is mirrored into TargetDir.
 	RepoPath string
 	// Version is the running svcman version; a rejected commit is re-checked when it changes.
+	// It's also re-checked once per Worker, i.e. on every daemon start.
 	Version string
 	Logger  *slog.Logger
 }
@@ -63,7 +64,7 @@ type Options struct {
 type planFunc func(old, newTree quadlet.Tree, ps reconcile.PlanState) (*reconcile.Plan, *reconcile.Manifest, error)
 
 type applyFunc func(ctx context.Context, p *reconcile.Plan, m *reconcile.Manifest,
-	savePending func([]string) error) reconcile.Result
+	savePending func(reconcile.Pending) error) reconcile.Result
 
 // Worker serializes reconciles. Triggers that arrive while a reconcile runs coalesce into one.
 type Worker struct {
@@ -73,6 +74,9 @@ type Worker struct {
 	manifestPath string
 	st           *state.State
 	trigger      chan struct{}
+	// rechecked is set by the first reject or completed apply of this worker; until then a
+	// rejected head is validated again
+	rechecked bool
 
 	// plan and apply are replaced by tests
 	plan  planFunc
@@ -173,10 +177,15 @@ func (w *Worker) reconcile(ctx context.Context) {
 		return
 	}
 
-	// a rejected head is only re-checked by a different svcman version; until then the
-	// last applied commit is re-applied to correct drift
+	// A rejected head is re-checked by a different svcman version and once after every
+	// daemon start (the rejection may come from the config, e.g. a wrong repo.path); until
+	// then the last applied commit is re-applied to correct drift. A rejection of another
+	// head is stale once the head has moved.
 	target := head
-	driftOnly := head == st.RejectedSHA && st.RejectedByVersion == w.opts.Version
+	driftOnly := head == st.RejectedSHA && st.RejectedByVersion == w.opts.Version && w.rechecked
+	if head != st.RejectedSHA {
+		st.RejectedSHA, st.RejectedByVersion, st.RejectedReason = "", "", ""
+	}
 	if driftOnly {
 		target = st.LastAppliedSHA
 		if target == "" {
@@ -223,8 +232,9 @@ func (w *Worker) reconcile(ctx context.Context) {
 // recordSuccess records a completed apply of target in the state, logs it and sets STATUS.
 func (w *Worker) recordSuccess(ctx context.Context, target, head string, res reconcile.Result, driftOnly bool) {
 	st := w.st
+	w.rechecked = true
 	st.LastAppliedSHA = target
-	st.PendingRestarts = nil
+	st.PendingRestarts, st.PendingStops = nil, nil
 	st.UnitErrors = res.UnitErrors // nil when no unit failed
 	st.Warnings = nil
 	for _, wr := range res.Warnings {
@@ -289,9 +299,10 @@ func (w *Worker) oldTree() (quadlet.Tree, error) {
 }
 
 // reject records head as rejected by this version. It's not retried until head or the
-// version changes.
+// version changes, or the daemon restarts.
 func (w *Worker) reject(head string, err error) {
 	w.log.Error("commit rejected", "sha", head, "err", err)
+	w.rechecked = true
 	w.st.RejectedSHA = head
 	w.st.RejectedByVersion = w.opts.Version
 	w.st.RejectedReason = err.Error()
@@ -314,9 +325,10 @@ func (w *Worker) rejectedStatus() string {
 	return "rejected " + short(w.st.RejectedSHA) + ": " + shorten(w.st.RejectedReason)
 }
 
-// savePending persists the restart set before Apply touches any file.
-func (w *Worker) savePending(restarts []string) error {
-	w.st.PendingRestarts = append([]string(nil), restarts...)
+// savePending persists the pending stops and restarts before Apply touches any unit or file.
+func (w *Worker) savePending(pn reconcile.Pending) error {
+	w.st.PendingStops = append([]string(nil), pn.Stops...)
+	w.st.PendingRestarts = append([]string(nil), pn.Restarts...)
 	return w.st.Save(w.statePath)
 }
 
@@ -353,7 +365,7 @@ func (w *Worker) defaultPlan(old, newTree quadlet.Tree, ps reconcile.PlanState) 
 }
 
 func (w *Worker) defaultApply(ctx context.Context, p *reconcile.Plan, m *reconcile.Manifest,
-	savePending func([]string) error) reconcile.Result {
+	savePending func(reconcile.Pending) error) reconcile.Result {
 	a := &reconcile.Applier{TargetDir: w.opts.TargetDir, ManifestPath: w.manifestPath, Systemd: w.opts.Systemd}
 	return a.Apply(ctx, p, m, savePending)
 }

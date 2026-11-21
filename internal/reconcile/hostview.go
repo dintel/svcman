@@ -13,7 +13,7 @@ import (
 )
 
 // TempSuffix ends the name of every temp file svcman creates in target_dir.
-const TempSuffix = ".svcman-tmp"
+const TempSuffix = quadlet.TempSuffix
 
 // notRegular is the hash recorded for a path that exists on disk but isn't a regular file.
 // It never equals a content hash, so such a path is always rewritten or reported.

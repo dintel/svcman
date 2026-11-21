@@ -16,6 +16,7 @@ func sample() *State {
 		RejectedByVersion: "v1.2.0",
 		RejectedReason:    "bad quadlet",
 		PendingRestarts:   []string{"a.service", "b.service"},
+		PendingStops:      []string{"d.service"},
 		UnitErrors:        map[string]string{"z.service": "start failed", "c.service": "timeout"},
 		Warnings:          []string{"app/x.conf: unowned drop-in applies to a.service"},
 		LastAttemptTime:   time.Date(2026, 11, 20, 10, 5, 0, 0, time.UTC),
@@ -100,6 +101,9 @@ func TestPlanState(t *testing.T) {
 	if !reflect.DeepEqual(ps.PendingRestarts, []string{"a.service", "b.service"}) {
 		t.Errorf("pending = %v", ps.PendingRestarts)
 	}
+	if !reflect.DeepEqual(ps.PendingStops, []string{"d.service"}) {
+		t.Errorf("pending stops = %v", ps.PendingStops)
+	}
 	if !reflect.DeepEqual(ps.FailedUnits, []string{"c.service", "z.service"}) {
 		t.Errorf("failed = %v", ps.FailedUnits)
 	}
@@ -119,6 +123,7 @@ last success:     2026-11-20T10:00:00Z (6m30s ago)
 last error:       rejected def5678: bad quadlet
 rejected:         def5678 (by svcman v1.2.0): bad quadlet
 pending restarts: a.service b.service
+pending stops:    d.service
 unit errors (2):
   c.service: timeout
   z.service: start failed

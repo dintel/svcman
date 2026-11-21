@@ -32,6 +32,13 @@ import (
 // DefaultTimeout bounds a single Sync call.
 const DefaultTimeout = 2 * time.Minute
 
+// Size limits for the files read from one commit under repo.path. A commit over them is
+// rejected rather than read into the memory of a root daemon.
+const (
+	DefaultMaxFileSize  = 8 << 20  // 8 MiB per file
+	DefaultMaxTotalSize = 64 << 20 // 64 MiB for all files
+)
+
 const (
 	remoteName     = "origin"
 	repoDirName    = "repo.git"
@@ -81,7 +88,10 @@ type Options struct {
 	StateDir string
 	// Timeout bounds each Sync call; DefaultTimeout when zero.
 	Timeout time.Duration
-	Logger  *slog.Logger
+	// MaxFileSize and MaxTotalSize bound the files Files reads; DefaultMaxFileSize and
+	// DefaultMaxTotalSize when zero.
+	MaxFileSize, MaxTotalSize int64
+	Logger                    *slog.Logger
 	// Transport, when set, is installed for the URL's scheme (tests use go-git's
 	// in-process server transport). It replaces the scheme's transport process-wide.
 	Transport transport.Transport
@@ -99,6 +109,12 @@ type Syncer struct {
 func New(opts Options) (*Syncer, error) {
 	if opts.Timeout == 0 {
 		opts.Timeout = DefaultTimeout
+	}
+	if opts.MaxFileSize == 0 {
+		opts.MaxFileSize = DefaultMaxFileSize
+	}
+	if opts.MaxTotalSize == 0 {
+		opts.MaxTotalSize = DefaultMaxTotalSize
 	}
 	if opts.Repo.Branch == "" {
 		opts.Repo.Branch = config.DefaultBranch
@@ -212,7 +228,8 @@ func (s *Syncer) open() (*git.Repository, error) {
 }
 
 func (s *Syncer) create() (*git.Repository, error) {
-	if err := os.MkdirAll(s.opts.StateDir, 0o755); err != nil { //nolint:gosec // state dir is world-readable by design
+	// the clone holds the private repo: keep it out of reach of local users
+	if err := os.MkdirAll(s.opts.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create state dir: %w", err)
 	}
 	repo, err := git.PlainInit(s.dir, true)
@@ -290,8 +307,9 @@ func (s *Syncer) auth() (transport.AuthMethod, error) {
 }
 
 // Files returns every file under dir (relative to the repo root) in commit sha, keyed by
-// slash-separated paths relative to dir. A missing dir, symlinks, submodules and unsafe
-// entry names give a *CommitError; a missing sha or object gives an error wrapping
+// slash-separated paths relative to dir. A missing dir, symlinks, submodules, unsafe entry
+// names, crafted trees (duplicate entries, entries of the wrong object type) and files over
+// the size limits give a *CommitError; a missing sha or object gives an error wrapping
 // ErrTreeUnavailable.
 func (s *Syncer) Files(sha, dir string) (map[string][]byte, error) {
 	repo := s.repo
@@ -315,22 +333,13 @@ func (s *Syncer) Files(sha, dir string) (map[string][]byte, error) {
 	}
 
 	dir = path.Clean(strings.TrimPrefix(filepath.ToSlash(dir), "/"))
+	w := &walker{repo: repo, base: dir, files: map[string][]byte{},
+		maxFile: s.opts.MaxFileSize, maxTotal: s.opts.MaxTotalSize}
 	if dir != "." {
-		entry, err := tree.FindEntry(dir)
-		switch {
-		case errors.Is(err, object.ErrEntryNotFound), errors.Is(err, object.ErrDirectoryNotFound):
-			return nil, &CommitError{Issues: []quadlet.Issue{{File: dir, Msg: "path not found in commit"}}}
-		case err != nil:
-			return nil, readError(dir, err)
-		case entry.Mode != filemode.Dir:
-			return nil, &CommitError{Issues: []quadlet.Issue{{File: dir, Msg: "path is not a directory"}}}
-		}
-		if tree, err = repo.TreeObject(entry.Hash); err != nil {
-			return nil, readError(dir, err)
+		if tree, err = w.subtree(tree, dir); err != nil {
+			return nil, err
 		}
 	}
-
-	w := &walker{repo: repo, base: dir, files: map[string][]byte{}}
 	if err := w.walk(tree, ""); err != nil {
 		return nil, err
 	}
@@ -341,10 +350,58 @@ func (s *Syncer) Files(sha, dir string) (map[string][]byte, error) {
 }
 
 type walker struct {
-	repo     *git.Repository
-	base     string
-	files    map[string][]byte
-	problems []quadlet.Issue
+	repo              *git.Repository
+	base              string
+	files             map[string][]byte
+	problems          []quadlet.Issue
+	maxFile, maxTotal int64
+	total             int64
+	overTotal         bool
+}
+
+func commitError(file, msg string) *CommitError {
+	return &CommitError{Issues: []quadlet.Issue{{File: file, Msg: msg}}}
+}
+
+// subtree resolves dir inside root one component at a time, so that a missing or
+// non-directory component is a commit error rather than an unavailable tree.
+func (w *walker) subtree(root *object.Tree, dir string) (*object.Tree, error) {
+	cur := root
+	parts := strings.Split(dir, "/")
+	for i, name := range parts {
+		at := strings.Join(parts[:i+1], "/")
+		var found *object.TreeEntry
+		for j := range cur.Entries {
+			if cur.Entries[j].Name != name {
+				continue
+			}
+			if found != nil {
+				return nil, commitError(at, "duplicate tree entry")
+			}
+			found = &cur.Entries[j]
+		}
+		switch {
+		case found == nil:
+			return nil, commitError(dir, "path not found in commit")
+		case found.Mode != filemode.Dir:
+			return nil, commitError(at, "path is not a directory")
+		}
+		sub, err := w.repo.TreeObject(found.Hash)
+		if err != nil {
+			if w.wrongType(found.Hash, err) {
+				return nil, commitError(at, "entry has the wrong object type")
+			}
+			return nil, readError(at, err)
+		}
+		cur = sub
+	}
+	return cur, nil
+}
+
+// wrongType reports whether err, from reading object h as a tree or blob, is because h
+// exists as another type of object. go-git reports that as a missing object.
+func (w *walker) wrongType(h plumbing.Hash, err error) bool {
+	return errors.Is(err, plumbing.ErrObjectNotFound) && w.repo.Storer.HasEncodedObject(h) == nil
 }
 
 func (w *walker) fullPath(rel string) string {
@@ -354,7 +411,12 @@ func (w *walker) fullPath(rel string) string {
 	return w.base + "/" + rel
 }
 
+func (w *walker) problem(rel, msg string) {
+	w.problems = append(w.problems, quadlet.Issue{File: w.fullPath(rel), Msg: msg})
+}
+
 func (w *walker) walk(tree *object.Tree, prefix string) error {
+	seen := make(map[string]bool, len(tree.Entries))
 	for _, e := range tree.Entries {
 		rel := e.Name
 		if prefix != "" {
@@ -369,41 +431,72 @@ func (w *walker) walk(tree *object.Tree, prefix string) error {
 			w.problems = append(w.problems, quadlet.Issue{File: at, Msg: msg})
 			continue
 		}
+		if seen[e.Name] {
+			w.problem(rel, "duplicate tree entry")
+			continue
+		}
+		seen[e.Name] = true
 		switch e.Mode {
 		case filemode.Dir:
 			sub, err := w.repo.TreeObject(e.Hash)
 			if err != nil {
+				if w.wrongType(e.Hash, err) {
+					w.problem(rel, "entry has the wrong object type")
+					continue
+				}
 				return readError(w.fullPath(rel), err)
 			}
 			if err := w.walk(sub, rel); err != nil {
 				return err
 			}
 		case filemode.Symlink:
-			w.problems = append(w.problems, quadlet.Issue{File: w.fullPath(rel), Msg: "symlinks are not supported"})
+			w.problem(rel, "symlinks are not supported")
 		case filemode.Submodule:
-			w.problems = append(w.problems, quadlet.Issue{File: w.fullPath(rel), Msg: "submodules are not supported"})
+			w.problem(rel, "submodules are not supported")
 		case filemode.Regular, filemode.Executable, filemode.Deprecated:
-			data, err := w.readBlob(e.Hash)
-			if err != nil {
-				return readError(w.fullPath(rel), err)
+			if err := w.readFile(rel, e.Hash); err != nil {
+				return err
 			}
-			w.files[rel] = data
 		default:
-			w.problems = append(w.problems, quadlet.Issue{File: w.fullPath(rel), Msg: "unsupported file mode " + e.Mode.String()})
+			w.problem(rel, "unsupported file mode "+e.Mode.String())
 		}
 	}
 	return nil
 }
 
-func (w *walker) readBlob(h plumbing.Hash) ([]byte, error) {
+// readFile reads blob h into w.files[rel], unless it or the running total is over the
+// size limits.
+func (w *walker) readFile(rel string, h plumbing.Hash) error {
 	blob, err := w.repo.BlobObject(h)
 	if err != nil {
-		return nil, err
+		if w.wrongType(h, err) {
+			w.problem(rel, "entry has the wrong object type")
+			return nil
+		}
+		return readError(w.fullPath(rel), err)
+	}
+	if blob.Size > w.maxFile {
+		w.problem(rel, fmt.Sprintf("file is %d bytes, over the %d byte limit", blob.Size, w.maxFile))
+		return nil
+	}
+	w.total += blob.Size
+	if w.total > w.maxTotal {
+		if !w.overTotal {
+			w.overTotal = true
+			w.problems = append(w.problems, quadlet.Issue{File: w.base,
+				Msg: fmt.Sprintf("files are over the %d byte total limit", w.maxTotal)})
+		}
+		return nil
 	}
 	r, err := blob.Reader()
 	if err != nil {
-		return nil, err
+		return readError(w.fullPath(rel), err)
 	}
 	defer r.Close() //nolint:errcheck // read-only
-	return io.ReadAll(r)
+	data, err := io.ReadAll(io.LimitReader(r, w.maxFile+1))
+	if err != nil {
+		return readError(w.fullPath(rel), err)
+	}
+	w.files[rel] = data
+	return nil
 }

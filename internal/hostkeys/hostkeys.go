@@ -277,10 +277,10 @@ func hostMatches(entry, norm string) bool {
 }
 
 // writeFile atomically replaces path with data (mode 0644), creating the
-// parent directory (0755) if missing.
+// parent directory (state_dir, 0700: it holds the private repo's clone) if missing.
 func writeFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // state_dir is world-readable by design
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
 	return fsutil.WriteFile(path, data, 0o644, "")

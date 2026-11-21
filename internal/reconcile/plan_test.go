@@ -57,6 +57,7 @@ func hostOf(disk quadlet.Tree, m *Manifest, newTree quadlet.Tree) HostView {
 
 type want struct {
 	writes, deletes, adopt, stops, starts, restarts []string
+	pendingStops                                    []string // stops when nil
 	reload                                          bool
 	warnings                                        []string // substrings, one per warning
 }
@@ -189,9 +190,29 @@ func TestMakePlan(t *testing.T) {
 			manifest: manifestOf(tree("a.container", ctrA, "b.container", ctrB)),
 			disk:     tree("a.container", ctrA, "b.container", ctrB),
 			state:    PlanState{FailedUnits: []string{"a.service", "b.service", "gone.service"}},
-			// a.service changed too: it may be running, so it's restarted rather than started
-			want: want{writes: []string{"a.container"}, starts: []string{"b.service"},
-				restarts: []string{"a.service"}, reload: true},
+			// a failed unit may still run its old config, so it's restarted, not started
+			want: want{writes: []string{"a.container"}, restarts: []string{"a.service", "b.service"}, reload: true},
+		},
+		{
+			name: "failed unit retry reloads", old: tree("a.container", ctrA),
+			new: tree("a.container", ctrA), manifest: manifestOf(tree("a.container", ctrA)),
+			disk:  tree("a.container", ctrA),
+			state: PlanState{FailedUnits: []string{"a.service"}},
+			// the unit may have failed because it wasn't generated yet
+			want: want{restarts: []string{"a.service"}, reload: true},
+		},
+		{
+			name: "adopt-only plan reloads", old: nil, new: tree("a.container", ctrA),
+			manifest: NewManifest(), disk: tree("a.container", ctrA),
+			want: want{adopt: []string{"a.container"}, starts: []string{"a.service"}, reload: true},
+		},
+		{
+			name: "pending stops still wanted are restarted", old: tree("a.container", ctrA, "b.container", ctrB),
+			new:      tree("a.container", ctrA, "b.container", ctrB),
+			manifest: manifestOf(tree("a.container", ctrA, "b.container", ctrB)),
+			disk:     tree("a.container", ctrA, "b.container", ctrB),
+			state:    PlanState{PendingStops: []string{"b.service", "gone.service"}},
+			want:     want{restarts: []string{"b.service"}, pendingStops: []string{"b.service", "gone.service"}},
 		},
 		{
 			name: "unit new since old but already deployed is restarted", old: tree("a.container", ctrA),
@@ -244,6 +265,11 @@ func TestMakePlan(t *testing.T) {
 			eq(t, "stops", p.Stops, tc.want.stops)
 			eq(t, "starts", p.Starts, tc.want.starts)
 			eq(t, "restarts", p.Restarts, tc.want.restarts)
+			wantPS := tc.want.pendingStops
+			if wantPS == nil {
+				wantPS = tc.want.stops
+			}
+			eq(t, "pending stops", p.PendingStops, wantPS)
 			if p.Reload != tc.want.reload {
 				t.Errorf("reload = %v, want %v", p.Reload, tc.want.reload)
 			}
@@ -370,5 +396,18 @@ func eq(t *testing.T, what string, got, want []string) {
 	t.Helper()
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("%s = %v, want %v", what, got, want)
+	}
+}
+
+func TestMakePlanUnownedDropInMasks(t *testing.T) {
+	newTree := tree("web/a.container", ctrA, "web/a.container.d/10.conf", "[Container]\nEnvironment=A=1\n")
+	m := manifestOf(newTree)
+	// same drop-in dir and conf name elsewhere in target_dir: quadlet uses only one of them
+	disk := merge(newTree, tree("other/a.container.d/10.conf", "[Container]\nEnvironment=A=2\n"))
+	_, err := MakePlan(newTree, newTree, m, hostOf(disk, m, newTree), PlanState{})
+	var he *HostError
+	if !errors.As(err, &he) || !strings.Contains(err.Error(),
+		"other/a.container.d/10.conf: unmanaged drop-in has the same name as web/a.container.d/10.conf") {
+		t.Fatalf("err = %v, want a host error about the masking drop-in", err)
 	}
 }

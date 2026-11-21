@@ -3,6 +3,7 @@ package systemd
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 )
@@ -24,7 +25,10 @@ type Call struct {
 	Restart []string // StartOrRestart only
 }
 
-// Fake is an in-memory Manager that records calls in order.
+// Fake is an in-memory Manager that records calls in order and keeps a minimal model of
+// unit state: a unit is active after a successful start or restart and inactive after a
+// successful stop. Starting an active unit is a no-op, as in systemd, so a unit runs the
+// config of the last Reload only if it was (re)started after it (see Current).
 //
 // UnitErrors maps a unit name to the error any Stop/StartOrRestart touching that
 // unit reports for it. ReloadErr is returned by Reload. CancelOn names an
@@ -39,10 +43,12 @@ type Fake struct {
 	CancelOn   string
 	calls      []Call
 	closed     bool
+	reloads    int            // number of successful reloads
+	active     map[string]int // active unit -> value of reloads when it was last (re)started
 }
 
 // NewFake returns an empty Fake.
-func NewFake() *Fake { return &Fake{UnitErrors: map[string]error{}} }
+func NewFake() *Fake { return &Fake{UnitErrors: map[string]error{}, active: map[string]int{}} }
 
 // Reload records a reload.
 func (f *Fake) Reload(ctx context.Context) error {
@@ -55,7 +61,11 @@ func (f *Fake) Reload(ctx context.Context) error {
 	if f.CancelOn == OpReload {
 		return context.Canceled
 	}
-	return f.ReloadErr
+	if f.ReloadErr != nil {
+		return f.ReloadErr
+	}
+	f.reloads++
+	return nil
 }
 
 // Stop records a stop of units.
@@ -69,7 +79,13 @@ func (f *Fake) Stop(ctx context.Context, units []string) (map[string]error, erro
 	if f.CancelOn == OpStop {
 		return map[string]error{}, context.Canceled
 	}
-	return f.unitErrors(units), nil
+	failed := f.unitErrors(units)
+	for _, u := range units {
+		if _, bad := failed[u]; !bad {
+			delete(f.active, u)
+		}
+	}
+	return failed, nil
 }
 
 // StartOrRestart records a start of start and a restart of restart.
@@ -83,7 +99,44 @@ func (f *Fake) StartOrRestart(ctx context.Context, start, restart []string) (map
 	if f.CancelOn == OpStartOrRestart {
 		return map[string]error{}, context.Canceled
 	}
-	return f.unitErrors(append(slices.Clone(start), restart...)), nil
+	failed := f.unitErrors(append(slices.Clone(start), restart...))
+	for _, u := range start {
+		if _, bad := failed[u]; !bad {
+			if _, running := f.active[u]; !running { // starting an active unit is a no-op
+				f.active[u] = f.reloads
+			}
+		}
+	}
+	for _, u := range restart {
+		if _, bad := failed[u]; !bad {
+			f.active[u] = f.reloads
+		}
+	}
+	return failed, nil
+}
+
+// Active reports whether unit is running.
+func (f *Fake) Active(unit string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.active[unit]
+	return ok
+}
+
+// Current reports whether unit is running and was (re)started after the last successful
+// Reload, i.e. runs the current config.
+func (f *Fake) Current(unit string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	gen, ok := f.active[unit]
+	return ok && gen == f.reloads
+}
+
+// ActiveUnits returns the sorted running units.
+func (f *Fake) ActiveUnits() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Sorted(maps.Keys(f.active))
 }
 
 // Close marks the Fake closed.
@@ -100,7 +153,7 @@ func (f *Fake) Calls() []Call {
 	return slices.Clone(f.calls)
 }
 
-// Reset clears the recorded calls.
+// Reset clears the recorded calls. Unit state is kept.
 func (f *Fake) Reset() {
 	f.mu.Lock()
 	defer f.mu.Unlock()

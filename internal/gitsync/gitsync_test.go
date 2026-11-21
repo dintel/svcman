@@ -619,3 +619,111 @@ func TestAuthSSH(t *testing.T) {
 		})
 	}
 }
+
+// rawTree stores a tree with exactly the given entries (no sorting or de-duplication).
+func (r *srcRepo) rawTree(entries ...object.TreeEntry) plumbing.Hash {
+	r.t.Helper()
+	o := r.st.NewEncodedObject()
+	if err := (&object.Tree{Entries: entries}).Encode(o); err != nil {
+		r.t.Fatal(err)
+	}
+	return r.store(o)
+}
+
+// rawCommit points main at a new commit of tree.
+func (r *srcRepo) rawCommit(tree plumbing.Hash) plumbing.Hash {
+	r.t.Helper()
+	sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(1700000000, 0)}
+	o := r.st.NewEncodedObject()
+	if err := (&object.Commit{Author: sig, Committer: sig, Message: "c", TreeHash: tree}).Encode(o); err != nil {
+		r.t.Fatal(err)
+	}
+	h := r.store(o)
+	if err := r.st.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("main"), h)); err != nil {
+		r.t.Fatal(err)
+	}
+	return h
+}
+
+// Crafted trees that git itself wouldn't produce are commit errors, not retried forever.
+func TestFilesCraftedTrees(t *testing.T) {
+	src := newSrcRepo(t)
+	blob := src.blob("[Container]\n")
+	inner := src.tree(files("x.container", "[Container]\n"))
+	tests := []struct {
+		name, dir string
+		root      []object.TreeEntry
+		want      quadlet.Issue
+	}{
+		{"path through a file", "file/sub", []object.TreeEntry{
+			{Name: "file", Mode: filemode.Regular, Hash: blob},
+		}, quadlet.Issue{File: "file", Msg: "path is not a directory"}},
+		{"duplicate file and directory", ".", []object.TreeEntry{
+			{Name: "a", Mode: filemode.Regular, Hash: blob},
+			{Name: "a", Mode: filemode.Dir, Hash: inner},
+		}, quadlet.Issue{File: "a", Msg: "duplicate tree entry"}},
+		{"duplicate on the repo path", "a", []object.TreeEntry{
+			{Name: "a", Mode: filemode.Dir, Hash: inner},
+			{Name: "a", Mode: filemode.Dir, Hash: inner},
+		}, quadlet.Issue{File: "a", Msg: "duplicate tree entry"}},
+		// the blob is also a regular file, so the fetch transfers it
+		{"directory entry pointing at a blob", "s", []object.TreeEntry{
+			{Name: "b", Mode: filemode.Regular, Hash: blob},
+			{Name: "s", Mode: filemode.Dir, Hash: src.rawTree(object.TreeEntry{Name: "d", Mode: filemode.Dir, Hash: blob})},
+		}, quadlet.Issue{File: "s/d", Msg: "entry has the wrong object type"}},
+		{"repo path pointing at a blob", "d", []object.TreeEntry{
+			{Name: "b", Mode: filemode.Regular, Hash: blob},
+			{Name: "d", Mode: filemode.Dir, Hash: blob},
+		}, quadlet.Issue{File: "d", Msg: "entry has the wrong object type"}},
+		{"file entry pointing at a tree", ".", []object.TreeEntry{
+			{Name: "f.container", Mode: filemode.Regular, Hash: inner},
+		}, quadlet.Issue{File: "f.container", Msg: "entry has the wrong object type"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := src.rawCommit(src.rawTree(tt.root...))
+			s := newSyncer(t, t.TempDir(), urlA, "main", map[string]*srcRepo{urlA: src})
+			mustSync(t, s)
+			got, err := s.Files(c.String(), tt.dir)
+			var ce *CommitError
+			if !errors.As(err, &ce) {
+				t.Fatalf("Files = %v, %v; want *CommitError", keys(got), err)
+			}
+			if len(ce.Issues) != 1 || ce.Issues[0] != tt.want {
+				t.Errorf("problems = %+v, want %+v", ce.Issues, tt.want)
+			}
+		})
+	}
+}
+
+func TestFilesSizeLimits(t *testing.T) {
+	src := newSrcRepo(t)
+	c := src.commit("main", plumbing.ZeroHash, files(
+		"sys/a.container", "[Container]\n", "sys/big.txt", strings.Repeat("x", 100),
+		"other/a", strings.Repeat("y", 40), "other/b", strings.Repeat("y", 40), "other/c", strings.Repeat("z", 40)))
+	s := newSyncer(t, t.TempDir(), urlA, "main", map[string]*srcRepo{urlA: src})
+	s.opts.MaxFileSize, s.opts.MaxTotalSize = 64, 100
+	mustSync(t, s)
+
+	_, err := s.Files(c.String(), "sys")
+	var ce *CommitError
+	if !errors.As(err, &ce) || len(ce.Issues) != 1 ||
+		ce.Issues[0] != (quadlet.Issue{File: "sys/big.txt", Msg: "file is 100 bytes, over the 64 byte limit"}) {
+		t.Fatalf("per-file limit: err = %v", err)
+	}
+	_, err = s.Files(c.String(), "other")
+	if !errors.As(err, &ce) || len(ce.Issues) != 1 ||
+		ce.Issues[0] != (quadlet.Issue{File: "other", Msg: "files are over the 100 byte total limit"}) {
+		t.Fatalf("total limit: err = %v", err)
+	}
+	s.opts.MaxTotalSize = 120
+	got, err := s.Files(c.String(), "other")
+	if err != nil || len(got) != 3 {
+		t.Fatalf("within limits: %v, %v", keys(got), err)
+	}
+
+	d, err := New(Options{Repo: config.Repo{URL: "https://example.com/r.git"}})
+	if err != nil || d.opts.MaxFileSize != DefaultMaxFileSize || d.opts.MaxTotalSize != DefaultMaxTotalSize {
+		t.Errorf("default limits = %d, %d, %v", d.opts.MaxFileSize, d.opts.MaxTotalSize, err)
+	}
+}

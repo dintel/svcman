@@ -146,14 +146,33 @@ func DefaultUnitName(typ, name string) string {
 }
 
 // unitName resolves the service name of a parsed quadlet file. ServiceName= is honoured
-// only in the base file's type section.
+// only in the base file's type section; the last value wins, as in quadlet, which appends
+// ".service" to it as it is. checkServiceName rejects the values this prediction can't
+// follow (quoting, escapes, continuation lines, an empty value).
 func unitName(f File, u *Unit) string {
 	if u != nil {
-		if e, ok := u.Lookup(typeInfo[f.Type].section, "ServiceName"); ok && e.Value != "" {
+		if e, ok := u.Lookup(typeInfo[f.Type].section, "ServiceName"); ok {
 			return e.Value + ".service"
 		}
 	}
 	return DefaultUnitName(f.Type, f.Name)
+}
+
+// isPlainUnitName reports whether s is a non-empty unit name prefix made only of ASCII
+// letters, digits and ":_.-". That excludes "@" (templates), quotes, escapes, whitespace
+// and "/".
+func isPlainUnitName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', strings.ContainsRune(":_.-", c):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Report is the result of validating a tree.
@@ -213,10 +232,19 @@ func (v *validator) errf(file string, line int, format string, args ...any) {
 	v.r.Errors = append(v.r.Errors, Issue{File: file, Line: line, Msg: fmt.Sprintf(format, args...)})
 }
 
+// RootlessDir is the top-level directory of /etc/containers/systemd that podman reads
+// for rootless users' quadlets (users/ and users/$UID); root's generator ignores it.
+const RootlessDir = "users"
+
 // checkFile classifies p and runs the checks that need only p itself and the files before it.
 func (v *validator) checkFile(p string, data []byte) {
 	f := Classify(p)
 	v.r.Files[p] = f
+	if strings.HasPrefix(p, RootlessDir+"/") {
+		v.errf(p, 0, "the top-level %s/ directory is podman's rootless quadlet search path; svcman manages root's units only",
+			RootlessDir)
+		return
+	}
 	switch {
 	case f.Kind == KindQuadlet:
 		v.quadlets = append(v.quadlets, f)
@@ -257,7 +285,28 @@ func (v *validator) checkQuadlet(f File, u *Unit) {
 	if u != nil && !u.HasSection(typeInfo[f.Type].section) {
 		v.errf(f.Path, 0, "missing [%s] section", typeInfo[f.Type].section)
 	}
+	if u != nil {
+		v.checkServiceName(f, u)
+	}
 	v.r.Units[f.Path] = unitName(f, u)
+}
+
+// checkServiceName rejects ServiceName= values whose unit name svcman can't predict
+// exactly the way quadlet computes it.
+func (v *validator) checkServiceName(f File, u *Unit) {
+	for _, e := range u.Entries(typeInfo[f.Type].section, "ServiceName") {
+		switch {
+		case e.Continued:
+			v.errf(f.Path, e.Line, "ServiceName= must not span continuation lines")
+		case e.Value == "":
+			v.errf(f.Path, e.Line, "ServiceName= must not be empty")
+		case strings.Contains(e.Value, "@"):
+			v.errf(f.Path, e.Line, "templates (@) are not supported in ServiceName=")
+		case !isPlainUnitName(e.Value):
+			v.errf(f.Path, e.Line, "ServiceName=%s must contain only letters, digits and \":_.-\" (no quotes, escapes or spaces)",
+				quote(e.Value))
+		}
+	}
 }
 
 // checkDropIn checks a drop-in on its own. u is nil if it didn't parse.

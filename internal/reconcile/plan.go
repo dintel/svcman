@@ -37,6 +37,8 @@ func joinIssues(is []quadlet.Issue) string {
 type PlanState struct {
 	// PendingRestarts were planned by an apply that didn't complete.
 	PendingRestarts []string
+	// PendingStops were stopped, or about to be stopped, by an apply that didn't complete.
+	PendingStops []string
 	// FailedUnits failed to start or restart on the last completed apply.
 	FailedUnits []string
 }
@@ -57,6 +59,11 @@ type Plan struct {
 	Restarts []string
 	Reload   bool
 	Warnings []quadlet.Issue
+
+	// PendingStops is Stops plus the pending stops of earlier incomplete applies. Apply
+	// persists it before stopping anything, so a unit stopped by an apply that then fails
+	// is started again even if the next run plans a different tree.
+	PendingStops []string
 }
 
 // Empty reports whether applying the plan would do nothing.
@@ -99,9 +106,14 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 
 	diff := diffPaths(old, newTree)
 	p.planUnits(old, rep, manifestUnits, diff, st)
-	// pending restarts mean an apply was interrupted, possibly after writing files but
-	// before its reload, so reload again before restarting
-	p.Reload = len(diff) > 0 || len(p.Writes) > 0 || len(p.Deletes) > 0 || len(st.PendingRestarts) > 0
+	// Pending restarts mean an apply was interrupted, possibly after writing files but
+	// before its reload, so reload again before restarting. Adopted files may never have
+	// been loaded (copied in by hand without a daemon-reload), and a failed unit may have
+	// failed because its unit wasn't generated yet, so both reload too.
+	newUnits := toSet(rep.UnitList())
+	retried := slices.ContainsFunc(st.FailedUnits, func(u string) bool { return newUnits[u] })
+	p.Reload = len(diff) > 0 || len(p.Writes) > 0 || len(p.Deletes) > 0 || len(p.Adopt) > 0 ||
+		len(st.PendingRestarts) > 0 || retried
 	quadlet.SortIssues(p.Warnings)
 	return p, nil
 }
@@ -186,12 +198,9 @@ func (p *Plan) planUnits(old quadlet.Tree, rep *quadlet.Report, manifestUnits, d
 			}
 		}
 	}
-	for _, u := range st.FailedUnits {
-		if newSet[u] {
-			starts[u] = true
-		}
-	}
-	for _, u := range st.PendingRestarts {
+	// a failed unit may still run its old config after a failed restart, and a pending
+	// stop may have taken effect: restart both (a restart of an inactive unit starts it)
+	for _, u := range slices.Concat(st.FailedUnits, st.PendingRestarts, st.PendingStops) {
 		if newSet[u] {
 			restarts[u] = true
 		}
@@ -213,11 +222,15 @@ func (p *Plan) planUnits(old quadlet.Tree, rep *quadlet.Report, manifestUnits, d
 	p.Stops = sortedKeys(stops)
 	p.Starts = sortedKeys(starts)
 	p.Restarts = sortedKeys(restarts)
+	for _, u := range st.PendingStops {
+		stops[u] = true
+	}
+	p.PendingStops = sortedKeys(stops)
 }
 
 // checkUnowned compares unowned host files with the desired tree. Collisions that change
-// which unit a desired file produces are host errors; an unowned drop-in that merely
-// applies to a managed unit is a warning.
+// which unit a desired file produces, or which drop-in quadlet uses, are host errors; an
+// unowned drop-in that merely applies to a managed unit is a warning.
 func checkUnowned(rep *quadlet.Report, unowned quadlet.Tree, warnings []quadlet.Issue) ([]quadlet.Issue, []quadlet.Issue) {
 	if len(unowned) == 0 {
 		return nil, warnings
@@ -228,6 +241,12 @@ func checkUnowned(rep *quadlet.Report, unowned quadlet.Tree, warnings []quadlet.
 	for rel, u := range rep.Units {
 		desiredBase[path.Base(rel)] = rel
 		desiredUnit[u] = rel
+	}
+	desiredDropIn := map[string]string{} // drop-in dir name + "/" + conf name -> path
+	for rel, f := range rep.Files {
+		if f.IsDropIn() {
+			desiredDropIn[dropInKey(f)] = rel
+		}
 	}
 
 	unownedRep := quadlet.Validate(unowned)
@@ -246,6 +265,11 @@ func checkUnowned(rep *quadlet.Report, unowned quadlet.Tree, warnings []quadlet.
 			continue
 		}
 		if !f.IsDropIn() {
+			continue
+		}
+		if d, ok := desiredDropIn[dropInKey(f)]; ok {
+			errs = append(errs, quadlet.Issue{File: rel,
+				Msg: fmt.Sprintf("unmanaged drop-in has the same name as %s (quadlet would mask one)", d)})
 			continue
 		}
 		var applies []string
@@ -269,6 +293,12 @@ func checkUnowned(rep *quadlet.Report, unowned quadlet.Tree, warnings []quadlet.
 			Msg: "unmanaged drop-in applies to " + strings.Join(applies, ", ")})
 	}
 	return errs, warnings
+}
+
+// dropInKey identifies a drop-in the way quadlet does: same-named drop-ins in directories
+// of the same name mask each other, wherever they are in the tree.
+func dropInKey(f quadlet.File) string {
+	return f.DropInDir + "/" + path.Base(f.Path)
 }
 
 // diffPaths returns the sorted paths added, modified or removed between old and newTree.

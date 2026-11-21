@@ -362,7 +362,7 @@ func TestTrustYes(t *testing.T) {
 		t.Errorf("non-22 port not bracketed: %q", data)
 	}
 	st, _ := os.Stat(stateDir)
-	if st.Mode().Perm() != 0o755 {
+	if st.Mode().Perm() != 0o700 {
 		t.Errorf("state dir mode = %v", st.Mode().Perm())
 	}
 }

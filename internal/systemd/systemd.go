@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	sddbus "github.com/coreos/go-systemd/v22/dbus"
 	godbus "github.com/godbus/dbus/v5"
@@ -30,25 +32,66 @@ const (
 	errNoSuchUnit = "org.freedesktop.systemd1.NoSuchUnit"
 )
 
-// DBus is a Manager backed by a system bus connection.
+// DefaultJobWait bounds how long one Stop or StartOrRestart call waits for its jobs. It's
+// far above systemd's own job timeouts (90s by default) and only guards against waiting
+// forever, e.g. on a job whose result signal was lost.
+const DefaultJobWait = 30 * time.Minute
+
+// DBus is a Manager backed by a system bus connection. It reconnects on the next call
+// after the connection drops (e.g. when dbus-broker restarts).
 type DBus struct {
+	mu   sync.Mutex
 	conn *sddbus.Conn
+	// jobWait bounds the wait for jobs; DefaultJobWait when zero
+	jobWait time.Duration
 }
 
 // NewDBus connects to the system bus. The connection isn't bound to a context: godbus
 // closes a context-bound connection as soon as the context is done, which on SIGTERM
 // would cut it before the webhook server and the worker are stopped. Close closes it.
 func NewDBus() (*DBus, error) {
-	conn, err := sddbus.NewSystemConnectionContext(context.Background())
+	conn, err := dial()
 	if err != nil {
-		return nil, fmt.Errorf("connect to systemd: %w", err)
+		return nil, err
 	}
 	return &DBus{conn: conn}, nil
 }
 
+func dial() (*sddbus.Conn, error) {
+	conn, err := sddbus.NewSystemConnectionContext(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("connect to systemd: %w", err)
+	}
+	return conn, nil
+}
+
+// connection returns a connected connection, reconnecting if the current one dropped.
+// A failed reconnect is a call-level error; the next call tries again.
+func (d *DBus) connection() (*sddbus.Conn, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.conn != nil && d.conn.Connected() {
+		return d.conn, nil
+	}
+	if d.conn != nil {
+		d.conn.Close()
+		d.conn = nil
+	}
+	conn, err := dial()
+	if err != nil {
+		return nil, err
+	}
+	d.conn = conn
+	return conn, nil
+}
+
 // Reload runs daemon-reload, which regenerates the quadlet units.
 func (d *DBus) Reload(ctx context.Context) error {
-	if err := d.conn.ReloadContext(ctx); err != nil {
+	conn, err := d.connection()
+	if err != nil {
+		return err
+	}
+	if err := conn.ReloadContext(ctx); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -59,19 +102,34 @@ func (d *DBus) Reload(ctx context.Context) error {
 
 // Stop stops units. A unit that is not loaded counts as stopped.
 func (d *DBus) Stop(ctx context.Context, units []string) (map[string]error, error) {
-	return d.run(ctx, []job{{units: units, submit: d.conn.StopUnitContext, ignoreNoSuchUnit: true}})
+	conn, err := d.connection()
+	if err != nil {
+		return map[string]error{}, err
+	}
+	return d.run(ctx, []job{{units: units, submit: conn.StopUnitContext, ignoreNoSuchUnit: true}})
 }
 
 // StartOrRestart starts the units in start and restarts the units in restart.
 func (d *DBus) StartOrRestart(ctx context.Context, start, restart []string) (map[string]error, error) {
+	conn, err := d.connection()
+	if err != nil {
+		return map[string]error{}, err
+	}
 	return d.run(ctx, []job{
-		{units: start, submit: d.conn.StartUnitContext},
-		{units: restart, submit: d.conn.RestartUnitContext},
+		{units: start, submit: conn.StartUnitContext},
+		{units: restart, submit: conn.RestartUnitContext},
 	})
 }
 
 // Close closes the D-Bus connection.
-func (d *DBus) Close() { d.conn.Close() }
+func (d *DBus) Close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.conn != nil {
+		d.conn.Close()
+		d.conn = nil
+	}
+}
 
 type submitFunc func(ctx context.Context, name, mode string, ch chan<- string) (int, error)
 
@@ -86,8 +144,8 @@ type pending struct {
 	ch   chan string
 }
 
-// run submits every job first and then waits for all of them. There is no
-// svcman-side timeout: systemd's own job timeouts apply.
+// run submits every job first and then waits for all of them, for at most jobWait in
+// total; units whose job hasn't finished by then fail with a per-unit error.
 func (d *DBus) run(ctx context.Context, jobs []job) (map[string]error, error) {
 	failed := map[string]error{}
 	var waits []pending
@@ -110,10 +168,21 @@ func (d *DBus) run(ctx context.Context, jobs []job) (map[string]error, error) {
 			waits = append(waits, pending{unit: unit, ch: ch})
 		}
 	}
-	for _, w := range waits {
+	limit := d.jobWait
+	if limit == 0 {
+		limit = DefaultJobWait
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	for i, w := range waits {
 		select {
 		case <-ctx.Done():
 			return failed, ctx.Err()
+		case <-timer.C:
+			for _, rest := range waits[i:] {
+				failed[rest.unit] = fmt.Errorf("job for %s didn't finish within %s", rest.unit, limit)
+			}
+			return failed, nil
 		case res := <-w.ch:
 			if res != jobResultDone {
 				failed[w.unit] = fmt.Errorf("job for %s finished with result %q", w.unit, res)

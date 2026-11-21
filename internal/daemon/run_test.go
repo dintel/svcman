@@ -108,6 +108,9 @@ func TestRunWithWebhook(t *testing.T) {
 	if fi, err := os.Stat(e.cfg.TargetDir); err != nil || fi.Mode().Perm() != 0o755 {
 		t.Errorf("target dir: %v, %v", fi, err)
 	}
+	if fi, err := os.Stat(e.cfg.StateDir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("state dir: %v, %v", fi, err)
+	}
 	if _, err := os.Stat(filepath.Join(e.cfg.TargetDir, "web", "web.container")); err != nil {
 		t.Errorf("web.container not applied: %v", err)
 	}
