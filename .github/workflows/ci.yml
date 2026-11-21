@@ -35,3 +35,4 @@ jobs:
       - uses: golangci/golangci-lint-action@v6
         with:
           version: v1.64.8
+          install-mode: goinstall   # prebuilt v1 binaries are built with go1.24 and refuse go 1.26 modules
