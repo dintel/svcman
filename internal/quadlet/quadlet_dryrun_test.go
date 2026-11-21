@@ -21,20 +21,7 @@ const quadletBin = "/usr/libexec/podman/quadlet"
 // (QUADLET_UNIT_DIRS), which needs neither root nor systemd. It's skipped when quadlet
 // isn't installed.
 func TestUnitNamesMatchQuadlet(t *testing.T) {
-	if _, err := os.Stat(quadletBin); err != nil {
-		t.Skipf("%s not available: %v", quadletBin, err)
-	}
-	// the tree uses .build/.artifact files and 5.8 naming rules; older generators
-	// (e.g. podman 4.9 on CI runners) would fail for reasons unrelated to svcman
-	ver, err := exec.Command(quadletBin, "-version").Output() //nolint:gosec // fixed binary path, test only
-	if err != nil {
-		t.Skipf("%s -version: %v", quadletBin, err)
-	}
-	var major, minor int
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(ver)), "%d.%d", &major, &minor); err != nil ||
-		major < 5 || (major == 5 && minor < 8) {
-		t.Skipf("quadlet %q is older than 5.8", strings.TrimSpace(string(ver)))
-	}
+	requireQuadlet(t)
 	tree := Tree{
 		"plain.container":     []byte("[Container]\nImage=docker.io/library/alpine:3\n"),
 		"plain.volume":        []byte("[Volume]\n"),
@@ -71,16 +58,7 @@ func TestUnitNamesMatchQuadlet(t *testing.T) {
 		t.Fatalf("tree doesn't validate: %v", rep.Errors)
 	}
 
-	dir := t.TempDir()
-	for rel, data := range tree {
-		p := filepath.Join(dir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	dir := writeTree(t, tree)
 	cmd := exec.Command(quadletBin, "-dryrun") //nolint:gosec // fixed binary path, test only
 	cmd.Env = append(os.Environ(), "QUADLET_UNIT_DIRS="+dir)
 	var stderr bytes.Buffer
@@ -122,4 +100,89 @@ func TestUnitNamesMatchQuadlet(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestPoliciesMatchQuadlet checks that the units Validate gives PolicyAuto are exactly the
+// ones podman's generator enables (links into a *.wants/*.requires/*.upholds directory),
+// running the generator into a temp output dir, which needs neither root nor systemd.
+func TestPoliciesMatchQuadlet(t *testing.T) {
+	requireQuadlet(t)
+	const (
+		img     = "[Container]\nImage=docker.io/library/alpine:3\n"
+		install = "[Install]\nWantedBy=multi-user.target\n"
+	)
+	tree := Tree{
+		"auto.container":            []byte(img + install),
+		"required.container":        []byte(img + "[Install]\nRequiredBy=default.target\n"),
+		"upheld.container":          []byte(img + "[Install]\nUpheldBy=default.target\n"),
+		"manual.container":          []byte(img + "# [Install]\n# WantedBy=multi-user.target\n"),
+		"alias.container":           []byte(img + "[Install]\nAlias=other.service\n"),
+		"reset.container":           []byte(img + install + "WantedBy=\n"),
+		"reset-then.container":      []byte(img + "[Install]\nWantedBy=\nWantedBy=default.target\n"),
+		"dropin.container":          []byte(img),
+		"dropin.container.d/i.conf": []byte(install),
+		"undone.container":          []byte(img + install),
+		"undone.container.d/i.conf": []byte("[Install]\nWantedBy=\n"),
+		"lan.network":               []byte("[Network]\n" + install),
+		"data.volume":               []byte("[Volume]\n"),
+	}
+	rep := Validate(tree)
+	if len(rep.Errors) != 0 {
+		t.Fatalf("tree doesn't validate: %v", rep.Errors)
+	}
+	dir := writeTree(t, tree)
+	out := t.TempDir()
+	cmd := exec.Command(quadletBin, out) //nolint:gosec // fixed binary path, test only
+	cmd.Env = append(os.Environ(), "QUADLET_UNIT_DIRS="+dir)
+	if msg, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("quadlet: %v\n%s", err, msg)
+	}
+	enabled := map[string]bool{}
+	links, err := filepath.Glob(filepath.Join(out, "*.*/*.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range links {
+		enabled[filepath.Base(l)] = true
+	}
+	for u, p := range rep.Policies {
+		if (p == PolicyAuto) != enabled[u] {
+			t.Errorf("%s: svcman policy %v, quadlet enabled = %v", u, p, enabled[u])
+		}
+	}
+}
+
+// requireQuadlet skips the test unless podman's quadlet 5.8 or newer is installed. The
+// trees use .build/.artifact files and 5.8 naming rules; older generators (e.g. podman 4.9
+// on CI runners) would fail for reasons unrelated to svcman.
+func requireQuadlet(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(quadletBin); err != nil {
+		t.Skipf("%s not available: %v", quadletBin, err)
+	}
+	ver, err := exec.Command(quadletBin, "-version").Output() //nolint:gosec // fixed binary path, test only
+	if err != nil {
+		t.Skipf("%s -version: %v", quadletBin, err)
+	}
+	var major, minor int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(ver)), "%d.%d", &major, &minor); err != nil ||
+		major < 5 || (major == 5 && minor < 8) {
+		t.Skipf("quadlet %q is older than 5.8", strings.TrimSpace(string(ver)))
+	}
+}
+
+// writeTree writes tree into a new temp dir and returns it.
+func writeTree(t *testing.T, tree Tree) string {
+	t.Helper()
+	dir := t.TempDir()
+	for rel, data := range tree {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }

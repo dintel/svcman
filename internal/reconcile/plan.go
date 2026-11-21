@@ -57,8 +57,10 @@ type Plan struct {
 	Stops    []string
 	Starts   []string
 	Restarts []string
-	Reload   bool
-	Warnings []quadlet.Issue
+	// TryRestarts are restarted only if running: changed units with PolicyManual.
+	TryRestarts []string
+	Reload      bool
+	Warnings    []quadlet.Issue
 
 	// PendingStops is Stops plus the pending stops of earlier incomplete applies. Apply
 	// persists it before stopping anything, so a unit stopped by an apply that then fails
@@ -68,7 +70,7 @@ type Plan struct {
 
 // Empty reports whether applying the plan would do nothing.
 func (p *Plan) Empty() bool {
-	return len(p.Writes)+len(p.Deletes)+len(p.Adopt)+len(p.Stops)+len(p.Starts)+len(p.Restarts) == 0 &&
+	return len(p.Writes)+len(p.Deletes)+len(p.Adopt)+len(p.Stops)+len(p.Starts)+len(p.Restarts)+len(p.TryRestarts) == 0 &&
 		!p.Reload
 }
 
@@ -219,9 +221,28 @@ func (p *Plan) planUnits(old quadlet.Tree, rep *quadlet.Report, manifestUnits, d
 		}
 	}
 
+	// The unit's policy decides what is really done: PolicyManual units are never started and
+	// only restarted if running; PolicyNever (.build) units are neither.
+	tryRestarts := map[string]bool{}
+	for u := range starts {
+		if rep.Policies[u] != quadlet.PolicyAuto {
+			delete(starts, u)
+		}
+	}
+	for u := range restarts {
+		switch rep.Policies[u] {
+		case quadlet.PolicyManual:
+			tryRestarts[u] = true
+			delete(restarts, u)
+		case quadlet.PolicyNever:
+			delete(restarts, u)
+		}
+	}
+
 	p.Stops = sortedKeys(stops)
 	p.Starts = sortedKeys(starts)
 	p.Restarts = sortedKeys(restarts)
+	p.TryRestarts = sortedKeys(tryRestarts)
 	for _, u := range st.PendingStops {
 		stops[u] = true
 	}

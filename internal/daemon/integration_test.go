@@ -237,7 +237,7 @@ func (e *itEnv) writeTarget(rel, data string) {
 }
 
 func ctr(image string, extra ...string) string {
-	return "[Container]\nImage=" + image + "\n" + strings.Join(extra, "")
+	return "[Container]\nImage=" + image + "\n" + strings.Join(extra, "") + wantedBy
 }
 
 // with returns a copy of base with kv pairs set; an empty value removes the path.
@@ -263,7 +263,7 @@ func TestIntegrationScriptedHistory(t *testing.T) {
 		"README.md":                    "infra\n",
 		"system/web/web.container":     ctr("web:1"),
 		"system/db/db.container":       ctr("db:1"),
-		"system/db/db.volume":          "[Volume]\n",
+		"system/db/db.volume":          "[Volume]\n" + wantedBy,
 		"system/cache/cache.container": ctr("cache:1"),
 	}
 	shaA := e.repo.commit("A", filesA)

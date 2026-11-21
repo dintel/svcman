@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/dintel/svcman/internal/fsutil"
@@ -41,14 +42,16 @@ func KindOf(err error) Kind {
 
 // Result describes what an Apply did.
 type Result struct {
-	Written    []string
-	Deleted    []string
-	Adopted    []string
-	Stopped    []string
-	Started    []string
-	Restarted  []string
-	UnitErrors map[string]string // unit -> error, from starts and restarts; nil when none failed
-	Warnings   []quadlet.Issue
+	Written   []string
+	Deleted   []string
+	Adopted   []string
+	Stopped   []string
+	Started   []string
+	Restarted []string
+	// TryRestarted were restarted if they were running (PolicyManual units).
+	TryRestarted []string
+	UnitErrors   map[string]string // unit -> error, from starts and restarts; nil when none failed
+	Warnings     []quadlet.Issue
 	// Err is nil when the apply ran to completion; KindOf classifies it.
 	Err error
 }
@@ -85,7 +88,7 @@ type Applier struct {
 // run can finish an interrupted apply even if it plans a different tree.
 type Pending struct {
 	Stops    []string // Plan.PendingStops
-	Restarts []string // Plan.Restarts
+	Restarts []string // Plan.Restarts and Plan.TryRestarts
 }
 
 // Apply carries out plan p. m is the manifest the plan was computed from.
@@ -110,7 +113,7 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, m *Manifest, savePending f
 	}
 
 	// 1. pending stops and restarts
-	if err := savePending(Pending{Stops: p.PendingStops, Restarts: p.Restarts}); err != nil {
+	if err := savePending(Pending{Stops: p.PendingStops, Restarts: slices.Concat(p.Restarts, p.TryRestarts)}); err != nil {
 		return fail(hostError("save pending units: " + err.Error()))
 	}
 
@@ -158,13 +161,14 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, m *Manifest, savePending f
 	}
 
 	// 6. start and restart
-	if len(p.Starts)+len(p.Restarts) > 0 {
+	if len(p.Starts)+len(p.Restarts)+len(p.TryRestarts) > 0 {
 		if err := a.inject(faultBeforeRestarts, 0); err != nil {
 			return fail(err)
 		}
-		failed, err := a.Systemd.StartOrRestart(ctx, p.Starts, p.Restarts)
+		failed, err := a.Systemd.StartOrRestart(ctx, p.Starts, p.Restarts, p.TryRestarts)
 		res.Started = res.recordUnits(p.Starts, failed)
 		res.Restarted = res.recordUnits(p.Restarts, failed)
+		res.TryRestarted = res.recordUnits(p.TryRestarts, failed)
 		if err != nil {
 			return fail(fmt.Errorf("start units: %w", err))
 		}

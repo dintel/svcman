@@ -23,6 +23,9 @@ import (
 	"github.com/dintel/svcman/internal/systemd"
 )
 
+// wantedBy makes a test unit PolicyAuto (started when deployed, restarted when changed).
+const wantedBy = "[Install]\nWantedBy=multi-user.target\n"
+
 const (
 	shaA = "aaaaaaa1111111111111111111111111111111111"
 	shaB = "bbbbbbb2222222222222222222222222222222222"
@@ -191,7 +194,7 @@ func (h *harness) run() *state.State {
 }
 
 func treeOf(name string) map[string][]byte {
-	return map[string][]byte{name: []byte("[Container]\nImage=x:1\n")}
+	return map[string][]byte{name: []byte("[Container]\nImage=x:1\n" + wantedBy)}
 }
 
 var errBad = &reconcile.CommitError{Issues: []quadlet.Issue{{File: "bad.container", Msg: "unsupported key"}}}
@@ -721,8 +724,8 @@ func TestDefaultPlanApply(t *testing.T) {
 	}
 	fake := systemd.NewFake()
 	syncer := &stubSyncer{head: shaA, trees: map[string]map[string][]byte{
-		shaA: {"web.container": []byte("[Container]\nImage=web:1\n")},
-		shaB: {"web.container": []byte("[Container]\nImage=web:2\n")},
+		shaA: {"web.container": []byte("[Container]\nImage=web:1\n" + wantedBy)},
+		shaB: {"web.container": []byte("[Container]\nImage=web:2\n" + wantedBy)},
 	}}
 	w, err := New(Options{Syncer: syncer, Systemd: fake, Notifier: &recNotifier{}, TargetDir: target, StateDir: stateDir})
 	if err != nil {
@@ -730,7 +733,7 @@ func TestDefaultPlanApply(t *testing.T) {
 	}
 	w.reconcile(context.Background())
 	data, err := os.ReadFile(filepath.Join(target, "web.container")) //nolint:gosec // test path
-	if err != nil || string(data) != "[Container]\nImage=web:1\n" {
+	if err != nil || string(data) != "[Container]\nImage=web:1\n"+wantedBy {
 		t.Fatalf("target file = %q, %v", data, err)
 	}
 	syncer.head = shaB

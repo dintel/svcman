@@ -15,7 +15,7 @@ import (
 	"github.com/dintel/svcman/internal/systemd"
 )
 
-const ctrC = "[Container]\nImage=c:1\n"
+const ctrC = "[Container]\nImage=c:1\n" + wantedBy
 
 // testHost simulates a host running reconciles the way the worker does: the last applied
 // tree, pending restarts and failed units stand in for the state file.
@@ -57,9 +57,9 @@ func (r *recorder) Stop(ctx context.Context, units []string) (map[string]error, 
 	return r.Manager.Stop(ctx, units)
 }
 
-func (r *recorder) StartOrRestart(ctx context.Context, start, restart []string) (map[string]error, error) {
+func (r *recorder) StartOrRestart(ctx context.Context, start, restart, tryRestart []string) (map[string]error, error) {
 	*r.events = append(*r.events, "start")
-	return r.Manager.StartOrRestart(ctx, start, restart)
+	return r.Manager.StartOrRestart(ctx, start, restart, tryRestart)
 }
 
 // reconcile plans and applies newTree, updating the simulated state like the worker would.
@@ -252,7 +252,7 @@ func TestApplyPartialWrite(t *testing.T) {
 	h.writeDisk("web/a.container/x", "x")
 	h.fake.Reset()
 
-	next := tree("db/b.container", "[Container]\nImage=b:2\n", "web/a.container", ctrA2)
+	next := tree("db/b.container", "[Container]\nImage=b:2\n"+wantedBy, "web/a.container", ctrA2)
 	_, res := h.reconcile(next, nil)
 	if KindOf(res.Err) != KindHost {
 		t.Fatalf("errKind = %s (%v), want host", KindOf(res.Err), res.Err)
@@ -301,7 +301,7 @@ func TestApplyFaultsConverge(t *testing.T) {
 	scenarios := []scenario{
 		{
 			name:     "commit change",
-			next:     tree("a.container", ctrA2, "b.container", ctrB, "d.container", "[Container]\nImage=d:1\n"),
+			next:     tree("a.container", ctrA2, "b.container", ctrB, "d.container", "[Container]\nImage=d:1\n"+wantedBy),
 			restarts: []string{"a.service"}, starts: []string{"d.service"},
 		},
 		{
@@ -311,7 +311,7 @@ func TestApplyFaultsConverge(t *testing.T) {
 		},
 		{
 			name:     "drift only",
-			prepare:  func(h *testHost) { h.writeDisk("b.container", "[Container]\nImage=evil\n") },
+			prepare:  func(h *testHost) { h.writeDisk("b.container", "[Container]\nImage=evil\n"+wantedBy) },
 			next:     base,
 			restarts: []string{"b.service"},
 		},
@@ -705,4 +705,43 @@ func TestApplyStoppedUnitRestoredAfterHeadChange(t *testing.T) {
 	if got := h.fake.ActiveUnits(); !slices.Equal(got, []string{"a.service", "b.service", "c.service"}) {
 		t.Fatalf("active = %v after the revert, want every unit of the tree running", got)
 	}
+}
+
+func TestApplyPolicies(t *testing.T) {
+	h := newTestHost(t)
+	first := tree("a.container", ctrA, "lemonade.container", ctrManual,
+		"app.build", buildApp, "Containerfile", "FROM x")
+	res := h.mustApply(first)
+	if !slices.Equal(res.Started, []string{"a.service"}) {
+		t.Fatalf("started = %v, want only the enabled unit", res.Started)
+	}
+	if !slices.Equal(h.fake.ActiveUnits(), []string{"a.service"}) {
+		t.Fatalf("active = %v", h.fake.ActiveUnits())
+	}
+
+	// a changed manual unit that isn't running stays stopped; a changed build isn't run
+	second := tree("a.container", ctrA, "lemonade.container", ctrManual+"Environment=X=1\n",
+		"app.build", "[Build]\nPull=newer\n"+buildApp, "Containerfile", "FROM y")
+	res = h.mustApply(second)
+	if !slices.Equal(res.TryRestarted, []string{"lemonade.service"}) || len(res.Restarted) != 0 {
+		t.Fatalf("result = %+v", res)
+	}
+	if h.fake.Active("lemonade.service") || h.fake.Active("app-build.service") {
+		t.Fatalf("active = %v", h.fake.ActiveUnits())
+	}
+
+	// started by hand, a manual unit is restarted on change and so runs the new config
+	if _, err := h.fake.StartOrRestart(context.Background(), []string{"lemonade.service"}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	third := tree("a.container", ctrA, "lemonade.container", ctrManual+"Environment=X=2\n",
+		"app.build", "[Build]\nPull=newer\n"+buildApp, "Containerfile", "FROM y")
+	h.mustApply(third)
+	if !h.fake.Current("lemonade.service") {
+		t.Fatal("running manual unit not restarted on its new config")
+	}
+	if !h.fake.Active("a.service") || h.fake.Active("app-build.service") {
+		t.Fatalf("active = %v", h.fake.ActiveUnits())
+	}
+	h.assertConverged(third)
 }

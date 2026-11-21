@@ -23,7 +23,7 @@ func TestFakeRecordsCallsInOrder(t *testing.T) {
 	if err := f.Reload(ctx); err != nil {
 		t.Fatalf("Reload: %v", err)
 	}
-	if errs, err := f.StartOrRestart(ctx, []string{"c.service"}, []string{"d.service"}); err != nil || len(errs) != 0 {
+	if errs, err := f.StartOrRestart(ctx, []string{"c.service"}, []string{"d.service"}, nil); err != nil || len(errs) != 0 {
 		t.Fatalf("StartOrRestart: errs=%v err=%v", errs, err)
 	}
 	f.Close()
@@ -75,7 +75,7 @@ func TestFakeUnitErrors(t *testing.T) {
 		t.Fatalf("Stop errs = %v, want %v", errs, want)
 	}
 
-	errs, err = f.StartOrRestart(ctx, []string{"ok.service"}, []string{"bad.service"})
+	errs, err = f.StartOrRestart(ctx, []string{"ok.service"}, []string{"bad.service"}, nil)
 	if err != nil {
 		t.Fatalf("StartOrRestart call error: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestFakeCancelOn(t *testing.T) {
 			case OpStop:
 				errs, err = f.Stop(ctx, []string{"a.service"})
 			case OpStartOrRestart:
-				errs, err = f.StartOrRestart(ctx, []string{"a.service"}, nil)
+				errs, err = f.StartOrRestart(ctx, []string{"a.service"}, nil, nil)
 			}
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("err = %v, want context.Canceled", err)
@@ -143,7 +143,7 @@ func TestFakeCancelledContext(t *testing.T) {
 	if errs, err := f.Stop(ctx, []string{"a.service"}); !errors.Is(err, context.Canceled) || len(errs) != 0 {
 		t.Fatalf("Stop = %v, %v", errs, err)
 	}
-	if errs, err := f.StartOrRestart(ctx, []string{"a.service"}, nil); !errors.Is(err, context.Canceled) || len(errs) != 0 {
+	if errs, err := f.StartOrRestart(ctx, []string{"a.service"}, nil, nil); !errors.Is(err, context.Canceled) || len(errs) != 0 {
 		t.Fatalf("StartOrRestart = %v, %v", errs, err)
 	}
 	if got := f.Calls(); len(got) != 0 {
@@ -161,7 +161,7 @@ func TestFakeFailsAfterClose(t *testing.T) {
 	if _, err := f.Stop(ctx, []string{"a.service"}); !errors.Is(err, ErrFakeClosed) {
 		t.Errorf("Stop = %v", err)
 	}
-	if _, err := f.StartOrRestart(ctx, []string{"a.service"}, nil); !errors.Is(err, ErrFakeClosed) {
+	if _, err := f.StartOrRestart(ctx, []string{"a.service"}, nil, nil); !errors.Is(err, ErrFakeClosed) {
 		t.Errorf("StartOrRestart = %v", err)
 	}
 	if got := f.Calls(); len(got) != 0 {
@@ -323,7 +323,7 @@ func TestDBusErrorName(t *testing.T) {
 func TestFakeUnitState(t *testing.T) {
 	f := NewFake()
 	ctx := context.Background()
-	if _, err := f.StartOrRestart(ctx, []string{"a.service", "b.service"}, nil); err != nil {
+	if _, err := f.StartOrRestart(ctx, []string{"a.service", "b.service"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !f.Active("a.service") || !f.Current("a.service") {
@@ -334,7 +334,7 @@ func TestFakeUnitState(t *testing.T) {
 	if err := f.Reload(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.StartOrRestart(ctx, []string{"a.service"}, []string{"b.service"}); err != nil {
+	if _, err := f.StartOrRestart(ctx, []string{"a.service"}, []string{"b.service"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !f.Active("a.service") || f.Current("a.service") {
@@ -353,7 +353,7 @@ func TestFakeUnitState(t *testing.T) {
 		t.Errorf("active = %v", f.ActiveUnits())
 	}
 	_ = f.Reload(ctx)
-	if _, err := f.StartOrRestart(ctx, nil, []string{"b.service"}); err != nil {
+	if _, err := f.StartOrRestart(ctx, nil, []string{"b.service"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if f.Current("b.service") {
@@ -362,7 +362,7 @@ func TestFakeUnitState(t *testing.T) {
 
 	// a failed reload doesn't change the config generation
 	delete(f.UnitErrors, "b.service")
-	if _, err := f.StartOrRestart(ctx, nil, []string{"b.service"}); err != nil {
+	if _, err := f.StartOrRestart(ctx, nil, []string{"b.service"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	f.ReloadErr = errors.New("reload failed")
@@ -390,5 +390,28 @@ func TestDBusRunWaitLimit(t *testing.T) {
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("run took %v despite a 20ms limit", d)
+	}
+}
+
+func TestFakeTryRestart(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake()
+	if _, err := f.StartOrRestart(ctx, []string{"on.service"}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.StartOrRestart(ctx, nil, nil, []string{"on.service", "off.service"}); err != nil {
+		t.Fatal(err)
+	}
+	if !f.Current("on.service") {
+		t.Error("active unit not restarted by try-restart")
+	}
+	if f.Active("off.service") {
+		t.Error("try-restart started an inactive unit")
+	}
+	if c := f.Calls()[2]; !slices.Equal(c.TryRestart, []string{"on.service", "off.service"}) {
+		t.Errorf("call = %+v", c)
 	}
 }

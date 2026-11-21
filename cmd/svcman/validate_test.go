@@ -24,7 +24,7 @@ func writeTree(t *testing.T, files map[string]string) string {
 
 func TestValidateClean(t *testing.T) {
 	dir := writeTree(t, map[string]string{
-		"web/nginx.container":           "[Container]\nImage=nginx\n",
+		"web/nginx.container":           "[Container]\nImage=nginx\n[Install]\nWantedBy=multi-user.target\n",
 		"web/nginx.container.d/10.conf": "[Container]\nPublishPort=80:80\n",
 		"web/conf/nginx.conf":           "server {}\n",
 		"data.volume":                   "[Volume]\n",
@@ -35,7 +35,7 @@ func TestValidateClean(t *testing.T) {
 		t.Fatalf("exit code = %d, stdout: %s stderr: %s", code, stdout, stderr)
 	}
 	for _, want := range []string{
-		"4 files (2 quadlet, 1 drop-in, 1 support), 2 units: data-volume.service nginx.service",
+		"4 files (2 quadlet, 1 drop-in, 1 support), 2 units: data-volume.service (manual), nginx.service",
 		"0 errors, 0 warnings",
 	} {
 		if !strings.Contains(stdout, want) {

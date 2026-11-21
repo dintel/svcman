@@ -20,9 +20,10 @@ const (
 
 // Call is one recorded Fake call.
 type Call struct {
-	Op      string
-	Units   []string // Stop: the stopped units; StartOrRestart: the started units
-	Restart []string // StartOrRestart only
+	Op         string
+	Units      []string // Stop: the stopped units; StartOrRestart: the started units
+	Restart    []string // StartOrRestart only
+	TryRestart []string // StartOrRestart only
 }
 
 // Fake is an in-memory Manager that records calls in order and keeps a minimal model of
@@ -88,18 +89,20 @@ func (f *Fake) Stop(ctx context.Context, units []string) (map[string]error, erro
 	return failed, nil
 }
 
-// StartOrRestart records a start of start and a restart of restart.
-func (f *Fake) StartOrRestart(ctx context.Context, start, restart []string) (map[string]error, error) {
+// StartOrRestart records a start of start, a restart of restart and a try-restart of
+// tryRestart (a restart only of units that are active).
+func (f *Fake) StartOrRestart(ctx context.Context, start, restart, tryRestart []string) (map[string]error, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.check(ctx); err != nil {
 		return map[string]error{}, err
 	}
-	f.calls = append(f.calls, Call{Op: OpStartOrRestart, Units: slices.Clone(start), Restart: slices.Clone(restart)})
+	f.calls = append(f.calls, Call{Op: OpStartOrRestart, Units: slices.Clone(start), Restart: slices.Clone(restart),
+		TryRestart: slices.Clone(tryRestart)})
 	if f.CancelOn == OpStartOrRestart {
 		return map[string]error{}, context.Canceled
 	}
-	failed := f.unitErrors(append(slices.Clone(start), restart...))
+	failed := f.unitErrors(slices.Concat(start, restart, tryRestart))
 	for _, u := range start {
 		if _, bad := failed[u]; !bad {
 			if _, running := f.active[u]; !running { // starting an active unit is a no-op
@@ -110,6 +113,13 @@ func (f *Fake) StartOrRestart(ctx context.Context, start, restart []string) (map
 	for _, u := range restart {
 		if _, bad := failed[u]; !bad {
 			f.active[u] = f.reloads
+		}
+	}
+	for _, u := range tryRestart {
+		if _, bad := failed[u]; !bad {
+			if _, running := f.active[u]; running { // try-restart leaves a stopped unit stopped
+				f.active[u] = f.reloads
+			}
 		}
 	}
 	return failed, nil

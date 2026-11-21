@@ -1,6 +1,7 @@
 package quadlet
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -424,5 +425,57 @@ func TestReadDir(t *testing.T) {
 	}
 	if _, _, err := ReadDir(filepath.Join(dir, "web/conf/a.conf")); err == nil {
 		t.Error("expected error for a file")
+	}
+}
+
+func TestPolicies(t *testing.T) {
+	const install = "[Install]\nWantedBy=multi-user.target\n"
+	tree := Tree{
+		"auto.container":            []byte(ctr + install),
+		"required.container":        []byte(ctr + "[Install]\nRequiredBy=x.target\n"),
+		"upheld.container":          []byte(ctr + "[Install]\nUpheldBy=x.target\n"),
+		"manual.container":          []byte(ctr + "# [Install]\n# WantedBy=multi-user.target\n"),
+		"alias.container":           []byte(ctr + "[Install]\nAlias=other.service\n"),
+		"reset.container":           []byte(ctr + install + "WantedBy=\n"),
+		"reset-then.container":      []byte(ctr + "[Install]\nWantedBy=\nWantedBy=default.target\n"),
+		"dropin.container":          []byte(ctr),
+		"dropin.container.d/i.conf": []byte(install),
+		"undone.container":          []byte(ctr + install),
+		"undone.container.d/i.conf": []byte("[Install]\nWantedBy=\n"),
+		"app.build":                 []byte("[Build]\nImageTag=localhost/app\n" + install),
+		"lan.network":               []byte("[Network]\n" + install),
+		"data.volume":               []byte("[Volume]\n"),
+	}
+	rep := Validate(tree)
+	if len(rep.Errors) != 0 {
+		t.Fatalf("errors: %v", rep.Errors)
+	}
+	want := map[string]Policy{
+		"auto.service":        PolicyAuto,
+		"required.service":    PolicyAuto,
+		"upheld.service":      PolicyAuto,
+		"manual.service":      PolicyManual,
+		"alias.service":       PolicyManual,
+		"reset.service":       PolicyManual,
+		"reset-then.service":  PolicyAuto,
+		"dropin.service":      PolicyAuto,
+		"undone.service":      PolicyManual,
+		"app-build.service":   PolicyNever,
+		"lan-network.service": PolicyAuto,
+		"data-volume.service": PolicyManual,
+	}
+	if !maps.Equal(rep.Policies, want) {
+		for u, p := range rep.Policies {
+			if want[u] != p {
+				t.Errorf("%s: policy %v, want %v", u, p, want[u])
+			}
+		}
+		t.Fatalf("policies = %v", rep.Policies)
+	}
+
+	// a type-wide drop-in enables every unit of its type
+	rep = Validate(Tree{"a.container": []byte(ctr), "container.d/i.conf": []byte(install)})
+	if rep.Policies["a.service"] != PolicyAuto {
+		t.Errorf("type-wide drop-in: policy %v, want auto", rep.Policies["a.service"])
 	}
 }

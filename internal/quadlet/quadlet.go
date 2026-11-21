@@ -179,8 +179,38 @@ func isPlainUnitName(s string) bool {
 type Report struct {
 	Files    map[string]File   // classification of every path
 	Units    map[string]string // quadlet file path -> service name
+	Policies map[string]Policy // service name -> start policy
 	Errors   []Issue
 	Warnings []Issue
+
+	parsed map[string]*Unit // quadlet and drop-in path -> parsed file (absent if it didn't parse)
+}
+
+// Policy says what svcman does with a unit beyond deploying its files.
+type Policy int
+
+const (
+	// PolicyAuto: started when deployed, restarted when changed. A unit gets it when its
+	// file or a drop-in has WantedBy=, RequiredBy= or UpheldBy= in [Install] (it's enabled).
+	PolicyAuto Policy = iota
+	// PolicyManual: never started; restarted when changed only if it is running. A unit
+	// without [Install] targets, like a service started by hand when needed.
+	PolicyManual
+	// PolicyNever: never started or restarted (.build units: images are built only when
+	// something needs them or by hand).
+	PolicyNever
+)
+
+// String returns the policy name used in logs and docs.
+func (p Policy) String() string {
+	switch p {
+	case PolicyAuto:
+		return "auto"
+	case PolicyManual:
+		return "manual"
+	default:
+		return "never"
+	}
 }
 
 // UnitList returns the sorted, de-duplicated set of unit names.
@@ -205,7 +235,8 @@ func (r *Report) DropInTargets(f File) []string {
 // quadlet subset. Every violation is reported; nothing stops at the first error.
 func Validate(tree Tree) *Report {
 	v := &validator{
-		r:          &Report{Files: map[string]File{}, Units: map[string]string{}},
+		r: &Report{Files: map[string]File{}, Units: map[string]string{}, Policies: map[string]Policy{},
+			parsed: map[string]*Unit{}},
 		baseFiles:  map[string]string{},
 		dropInKeys: map[string]string{},
 	}
@@ -214,6 +245,7 @@ func Validate(tree Tree) *Report {
 	}
 	v.checkDropInTargets()
 	v.checkUnitCollisions()
+	v.setPolicies()
 	SortIssues(v.r.Errors)
 	SortIssues(v.r.Warnings)
 	return v.r
@@ -262,6 +294,8 @@ func (v *validator) checkFile(p string, data []byte) {
 			v.errf(p, 0, "%v", err)
 		}
 		u = nil
+	} else {
+		v.r.parsed[p] = u
 	}
 	if f.Kind == KindQuadlet {
 		v.checkQuadlet(f, u)
@@ -365,4 +399,75 @@ func SortIssues(is []Issue) {
 		}
 		return is[a].Line < is[b].Line
 	})
+}
+
+// setPolicies computes each unit's start policy from its file and the drop-ins that apply
+// to it, read in the order quadlet merges them: the base file, then drop-ins sorted by
+// file name.
+func (v *validator) setPolicies() {
+	for _, q := range v.quadlets {
+		name := v.r.Units[q.Path]
+		if q.Type == "build" {
+			v.r.Policies[name] = PolicyNever
+			continue
+		}
+		if hasInstallTarget(v.r.sources(q.Path)) {
+			v.r.Policies[name] = PolicyAuto
+		} else {
+			v.r.Policies[name] = PolicyManual
+		}
+	}
+}
+
+// sources returns the parsed base file q and the parsed drop-ins that apply to it, the
+// drop-ins sorted by file name.
+func (r *Report) sources(q string) []*Unit {
+	var res []*Unit
+	if u := r.parsed[q]; u != nil {
+		res = append(res, u)
+	}
+	qf := r.Files[q]
+	var dropIns []string
+	for p, f := range r.Files {
+		if f.IsDropIn() && f.AppliesTo(qf.Type, qf.Name) && r.parsed[p] != nil {
+			dropIns = append(dropIns, p)
+		}
+	}
+	slices.SortFunc(dropIns, func(a, b string) int { return strings.Compare(path.Base(a), path.Base(b)) })
+	for _, p := range dropIns {
+		res = append(res, r.parsed[p])
+	}
+	return res
+}
+
+// installTargetKeys are the [Install] keys that make systemd start a unit at boot.
+var installTargetKeys = []string{"WantedBy", "RequiredBy", "UpheldBy"}
+
+// hasInstallTarget reports whether the merged files leave a non-empty WantedBy=,
+// RequiredBy= or UpheldBy= list in [Install]; an empty assignment resets its list.
+func hasInstallTarget(units []*Unit) bool {
+	n := map[string]int{}
+	for _, u := range units {
+		for _, s := range u.Sections {
+			if s.Name != "Install" {
+				continue
+			}
+			for _, e := range s.Entries {
+				if !slices.Contains(installTargetKeys, e.Key) {
+					continue
+				}
+				if strings.TrimSpace(e.Value) == "" {
+					n[e.Key] = 0
+				} else {
+					n[e.Key]++
+				}
+			}
+		}
+	}
+	for _, c := range n {
+		if c > 0 {
+			return true
+		}
+	}
+	return false
 }

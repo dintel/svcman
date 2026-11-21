@@ -18,13 +18,13 @@ push to main → poll or webhook
   → stop units that disappeared
   → delete/write files in target_dir (atomic writes)
   → systemctl daemon-reload (if anything changed, a file was adopted or a failed unit is retried)
-  → start new units, restart affected units
+  → start new units, restart affected units (according to each unit's start policy)
   → record the applied commit in state.json, report via sd_notify STATUS
 ```
 
 Each file in the repo is owned by svcman once written; ownership is tracked in `/var/lib/svcman/manifest.json`. Files in `target_dir` that svcman didn't write are left alone.
 
-Every run also corrects drift: an owned file that was edited or deleted on the host is rewritten, and its unit restarted.
+Every run also corrects drift: an owned file that was edited or deleted on the host is rewritten, and its unit restarted (subject to its start policy, below).
 
 A commit that fails validation is **rejected** and not retried until a new commit arrives, svcman is upgraded, or the daemon restarts (it re-checks a rejected head once after every start, since the cause may have been the config, e.g. a wrong `repo.path`). Drift correction against the last applied commit keeps running meanwhile. Host problems (a file collision, a failed daemon-reload, a network error) are **retried** on every run.
 
@@ -32,15 +32,15 @@ svcman is crash-safe: the applied commit only advances after the start/restart p
 
 ## Managed repo layout
 
-The managed repo is separate from svcman. Put one app per subdirectory, so that support-file changes only restart that app:
+The managed repo is separate from svcman. One app per subdirectory keeps it readable:
 
 ```
 system/
   container.d/10-common.conf        # type-wide drop-in → restarts all containers
   web/
-    nginx.container
+    nginx.container                  # Volume=./conf:/etc/nginx:ro
     nginx.container.d/10-limits.conf
-    conf/nginx.conf                  # support file → restarts units in web/
+    conf/nginx.conf                  # support file → restarts nginx (named via ./conf)
   db/
     postgres.container
     pgdata.volume
@@ -57,7 +57,19 @@ What a change restarts:
 | per-unit drop-in `foo.container.d/*.conf` | that unit |
 | prefix drop-in `foo-.container.d/*.conf` | every unit of that type whose base filename starts with `foo-` |
 | type-wide drop-in `container.d/*.conf` | every unit of that type |
-| support file (kube YAML, Containerfile, config) | every unit in the nearest directory (itself or an ancestor) that contains quadlet files |
+| support file (kube YAML, Containerfile, config) | the units whose quadlet file or drop-ins name it, or a directory above it, by a relative path; a file nothing names restarts nothing (warning in `svcman status`) |
+
+A quadlet file or drop-in names a support file when one of its values, split into words at whitespace, quotes, `,`, `:` and `=`, is the file's path or a parent directory's path relative to the quadlet file's directory (or the drop-in's directory). For example `Yaml=app.yaml`, `EnvironmentFile=app.env`, `File=Containerfile`, `Volume=./conf:/etc/nginx:ro` (everything under `conf/`), or `SetWorkingDirectory=.` (the whole directory). Absolute paths never match. A file used only indirectly, such as one `COPY`'d by a Containerfile, isn't seen: name it, or restart by hand.
+
+Then each unit's **start policy** decides what really happens:
+
+| Policy | Which units | Deployed | Changed |
+|---|---|---|---|
+| auto | `[Install]` has `WantedBy=`, `RequiredBy=` or `UpheldBy=` (in the file or a drop-in), i.e. the unit is enabled | started | restarted |
+| manual | no such `[Install]` entry, e.g. a resource-hungry service started by hand when needed | not started | restarted only if it is running (try-restart) |
+| never | `.build` units | not started | not restarted |
+
+A removed unit is stopped whatever its policy. `.build` units still run when a unit that needs the image starts (quadlet adds the dependency for `Image=foo.build`, or use `Wants=`); after changing a build, rebuild by hand with `systemctl restart foo-build.service`. svcman decides `[Install]` the way quadlet does (an empty `WantedBy=` resets the list), and `svcman validate` marks manual and never units in its unit list.
 
 Unit names follow quadlet: `foo.container` and `foo.kube` → `foo.service`; `foo.volume` → `foo-volume.service`, and likewise for `.network`, `.pod`, `.build`, `.image` and `.artifact`. `ServiceName=` in the base file's type section (`[Container]`, `[Volume]`, …) overrides the name: quadlet appends `.service` to the value as it is (`ServiceName=web` → `web.service`, `ServiceName=web.service` → `web.service.service`), and the last `ServiceName=` wins.
 
@@ -229,10 +241,9 @@ A valid signature returns 202 and triggers a sync; a bad or missing one returns 
 
 - Templates (`foo@.container`) aren't supported.
 - Restarting a `.volume` or `.network` unit doesn't recreate the volume or network, so most changes to them don't take effect until the volume or network is removed by hand. Containers that use it are restarted too: quadlet makes them `Requires=` and `After=` its service.
-- A support-file change restarts every unit in the nearest quadlet directory, hence one app per subdirectory.
+- A support file used only indirectly (e.g. copied in by a Containerfile) doesn't restart anything when it changes; name it in the quadlet file or restart by hand.
 - Image updates under the same tag aren't detected. Use `AutoUpdate=registry` with `podman-auto-update.timer`.
-- Units without an `[Install]` section are started now but not at boot.
-- There's no opt-out of starts and restarts: every newly deployed unit is started and every changed one restarted, including a oneshot service meant to be run only by a timer.
+- A manual unit that an interrupted apply had stopped (a unit removed from the repo and restored by a revert before the apply finished) is not started again: svcman doesn't know whether it was running.
 - Files are written with mode 0644 and directories with 0755; executable bits in git are dropped (e.g. a script in a build context; set the mode in the Containerfile instead).
 - `.timer` and `.socket` units can't be managed from this directory (quadlet doesn't generate them).
 - Changing `target_dir` leaves the files svcman wrote at the old location behind. Changing `repo.path` mirrors the new directory: managed files that aren't in it are deleted and their units stopped, as with any commit that removes them.

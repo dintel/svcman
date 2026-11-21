@@ -248,12 +248,12 @@ func (w *Worker) recordSuccess(ctx context.Context, target, head string, res rec
 
 	level := slog.LevelInfo
 	if len(res.Written)+len(res.Deleted)+len(res.Adopted)+len(res.Stopped)+len(res.Started)+
-		len(res.Restarted)+len(res.UnitErrors) == 0 {
+		len(res.Restarted)+len(res.TryRestarted)+len(res.UnitErrors) == 0 {
 		level = slog.LevelDebug // nothing changed: don't log every poll
 	}
 	w.log.Log(ctx, level, "applied", "sha", target, "written", len(res.Written), "deleted", len(res.Deleted),
 		"adopted", len(res.Adopted), "stopped", res.Stopped, "started", res.Started,
-		"restarted", res.Restarted, "unit_errors", len(res.UnitErrors), "warnings", len(res.Warnings))
+		"restarted", res.Restarted, "restarted_if_running", res.TryRestarted, "unit_errors", len(res.UnitErrors), "warnings", len(res.Warnings))
 	for u, e := range res.UnitErrors {
 		w.log.Warn("unit failed", "unit", u, "err", e)
 	}

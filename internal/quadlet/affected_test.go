@@ -7,14 +7,17 @@ import (
 
 func affectedTree() Tree {
 	return Tree{
-		"container.d/10-common.conf":        []byte("[Container]\nLabel=a=b\n"),
-		"web/nginx.container":               []byte(ctr),
-		"web/nginx-exporter.container":      []byte(ctr),
-		"web/nginx.container.d/10.conf":     []byte("[Container]\nMemory=1G\n"),
-		"web/nginx-.container.d/20.conf":    []byte("[Container]\nLabel=x=y\n"),
-		"web/conf/nginx.conf":               []byte("server {}\n"),
-		"web/conf/sites/default.conf":       []byte("x\n"),
-		"db/postgres.container":             []byte("[Container]\nImage=pg\nServiceName=pg\n"),
+		"container.d/10-common.conf":     []byte("[Container]\nLabel=a=b\nEnvironmentFile=common.env\n"),
+		"container.d/common.env":         []byte("A=1\n"),
+		"web/nginx.container":            []byte(ctr + "Volume=./conf:/etc/nginx:ro\nVolume=/srv/data:/data\n"),
+		"web/nginx-exporter.container":   []byte(ctr),
+		"web/nginx.container.d/10.conf":  []byte("[Container]\nMemory=1G\n"),
+		"web/nginx-.container.d/20.conf": []byte("[Container]\nLabel=x=y\nEnvironmentFile=exporter.env\n"),
+		"web/exporter.env":               []byte("B=2\n"),
+		"web/conf/nginx.conf":            []byte("server {}\n"),
+		"web/conf/sites/default.conf":    []byte("x\n"),
+		"db/postgres.container": []byte("[Container]\nImage=pg\nServiceName=pg\n" +
+			"Volume=\"./init:/docker-entrypoint-initdb.d\"\n"),
 		"db/pgdata.volume":                  []byte("[Volume]\n"),
 		"db/volume.d/opts.conf":             []byte("[Volume]\n"),
 		"backend.network":                   []byte("[Network]\n"),
@@ -24,7 +27,7 @@ func affectedTree() Tree {
 		"docs/README.md":                    []byte("hi\n"),
 		"web/nginx.container.d/readme.txt":  []byte("notes\n"),
 		"other/deep/nested/Containerfile":   []byte("FROM x\n"),
-		"other/deep/nested/build.build":     []byte("[Build]\nImageTag=x\n"),
+		"other/deep/nested/build.build":     []byte("[Build]\nImageTag=x\nFile=Containerfile\nSetWorkingDirectory=.\n"),
 		"other/deep/nested/more/script.sh":  []byte("#!/bin/sh\n"),
 		"other/deep/nested/more/x/data.txt": []byte("d\n"),
 	}
@@ -52,18 +55,24 @@ func TestAffectedUnits(t *testing.T) {
 		{"removed type-wide drop-in", []string{"web/container.d/gone.conf"}, []string{"nginx-exporter.service", "nginx.service", "pg.service"}, 0},
 		{"kube type drop-in", []string{"kube.d/x.conf"}, []string{"app.service"}, 0},
 		{"volume type drop-in", []string{"db/volume.d/opts.conf"}, []string{"pgdata-volume.service"}, 0},
-		{"support file in own dir", []string{"kube/app.yaml"}, []string{"app.service"}, 0},
-		{"nested support file", []string{"web/conf/nginx.conf"}, []string{"nginx-exporter.service", "nginx.service"}, 0},
-		{"deeply nested support file", []string{"web/conf/sites/default.conf"}, []string{"nginx-exporter.service", "nginx.service"}, 0},
-		{"removed support file", []string{"web/conf/old.conf"}, []string{"nginx-exporter.service", "nginx.service"}, 0},
-		{"support file in removed dir", []string{"db/init/gone.sql"}, []string{"pg.service", "pgdata-volume.service"}, 0},
-		{"non-conf file in drop-in dir", []string{"web/nginx.container.d/readme.txt"}, []string{"nginx-exporter.service", "nginx.service"}, 0},
-		{"support file falls back to root", []string{"docs/README.md"}, []string{"backend-network.service"}, 0},
-		{"nested build dir", []string{"other/deep/nested/more/x/data.txt"}, []string{"build-build.service"}, 0},
+		{"support file named by Yaml=", []string{"kube/app.yaml"}, []string{"app.service"}, 0},
+		{"file in a directory named by Volume=", []string{"web/conf/nginx.conf"}, []string{"nginx.service"}, 0},
+		{"deeply nested file in a named directory", []string{"web/conf/sites/default.conf"}, []string{"nginx.service"}, 0},
+		{"removed file in a named directory", []string{"web/conf/old.conf"}, []string{"nginx.service"}, 0},
+		{"quoted Volume= value", []string{"db/init/gone.sql"}, []string{"pg.service"}, 0},
+		{"named by a prefix drop-in, relative to the unit", []string{"web/exporter.env"}, []string{"nginx-exporter.service"}, 0},
+		{"named by a type-wide drop-in, relative to the drop-in", []string{"container.d/common.env"},
+			[]string{"nginx-exporter.service", "nginx.service", "pg.service"}, 0},
+		{"File= of a build", []string{"other/deep/nested/Containerfile"}, []string{"build-build.service"}, 0},
+		{"inside SetWorkingDirectory=.", []string{"other/deep/nested/more/x/data.txt"}, []string{"build-build.service"}, 0},
+		{"unreferenced file in a drop-in dir", []string{"web/nginx.container.d/readme.txt"}, []string{}, 1},
+		{"unreferenced file", []string{"docs/README.md"}, []string{}, 1},
+		{"name prefix is not a reference", []string{"web/conf.bak"}, []string{}, 1},
+		{"absolute paths are not references", []string{"srv/data/x"}, []string{}, 1},
 		{"marker", []string{".svcman-allow-empty"}, []string{}, 0},
 		{"none", nil, []string{}, 0},
 		{"union and dedup", []string{"web/nginx.container", "web/conf/nginx.conf", "kube/app.kube", "db/postgres.container"},
-			[]string{"app.service", "nginx-exporter.service", "nginx.service", "pg.service"}, 0},
+			[]string{"app.service", "nginx.service", "pg.service"}, 0},
 		{"all containers", []string{"container.d/x.conf", "kube/app.yaml"}, allContainers, 0},
 	}
 	for _, tt := range tests {
@@ -79,16 +88,17 @@ func TestAffectedUnits(t *testing.T) {
 	}
 }
 
-func TestAffectedUnitsSupportWithoutQuadletDir(t *testing.T) {
+func TestAffectedUnitsUnreferenced(t *testing.T) {
 	tree := Tree{
 		"web/nginx.container": []byte(ctr),
 		"docs/README.md":      []byte("hi\n"),
 	}
 	got, warns := AffectedUnits([]string{"docs/README.md", "top.txt", "web/x.conf"}, Validate(tree))
-	if want := []string{"nginx.service"}; !slices.Equal(got, want) {
-		t.Errorf("units = %v, want %v", got, want)
+	if len(got) != 0 {
+		t.Errorf("units = %v, want none", got)
 	}
-	if len(warns) != 2 || warns[0].File != "docs/README.md" || warns[1].File != "top.txt" {
+	if len(warns) != 3 || warns[0].File != "docs/README.md" || warns[1].File != "top.txt" || warns[2].File != "web/x.conf" ||
+		warns[0].Msg != "no quadlet file refers to this file, no unit restarted" {
 		t.Errorf("warnings = %v", warns)
 	}
 }

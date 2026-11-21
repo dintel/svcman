@@ -9,11 +9,19 @@ import (
 	"github.com/dintel/svcman/internal/quadlet"
 )
 
+// wantedBy makes a test unit PolicyAuto (started when deployed, restarted when changed).
+const wantedBy = "[Install]\nWantedBy=multi-user.target\n"
+
 const (
-	ctrA  = "[Container]\nImage=a:1\n"
-	ctrA2 = "[Container]\nImage=a:2\n"
-	ctrB  = "[Container]\nImage=b:1\n"
-	vol   = "[Volume]\n"
+	ctrManual = "[Container]\nImage=lemonade:1\n" // no [Install]: PolicyManual
+	buildApp  = "[Build]\nImageTag=localhost/app\nFile=Containerfile\n" + wantedBy
+)
+
+const (
+	ctrA  = "[Container]\nImage=a:1\n" + wantedBy
+	ctrA2 = "[Container]\nImage=a:2\n" + wantedBy
+	ctrB  = "[Container]\nImage=b:1\n" + wantedBy
+	vol   = "[Volume]\n" + wantedBy
 )
 
 func tree(kv ...string) quadlet.Tree {
@@ -57,14 +65,15 @@ func hostOf(disk quadlet.Tree, m *Manifest, newTree quadlet.Tree) HostView {
 }
 
 type want struct {
-	writes, deletes, adopt, stops, starts, restarts []string
-	pendingStops                                    []string // stops when nil
-	reload                                          bool
-	warnings                                        []string // substrings, one per warning
+	writes, deletes, adopt, stops, starts, restarts, tryRestarts []string
+	pendingStops                                                 []string // stops when nil
+	reload                                                       bool
+	warnings                                                     []string // substrings, one per warning
 }
 
 func TestMakePlan(t *testing.T) {
 	base := tree("web/a.container", ctrA, "db/b.container", ctrB, "db/data.volume", vol)
+	refBase := merge(base, tree("web/a.container", ctrA+"[Container]\nVolume=./conf:/etc/nginx:ro\n"))
 
 	tests := []struct {
 		name     string
@@ -98,7 +107,7 @@ func TestMakePlan(t *testing.T) {
 		},
 		{
 			name: "rename via ServiceName", old: tree("a.container", ctrA),
-			new:      tree("a.container", "[Container]\nImage=a:1\nServiceName=web\n"),
+			new:      tree("a.container", "[Container]\nImage=a:1\nServiceName=web\n"+wantedBy),
 			manifest: manifestOf(tree("a.container", ctrA)), disk: tree("a.container", ctrA),
 			want: want{writes: []string{"a.container"}, stops: []string{"a.service"},
 				starts: []string{"web.service"}, reload: true},
@@ -164,11 +173,70 @@ func TestMakePlan(t *testing.T) {
 				restarts: []string{"web-a.service", "web-b.service"}, reload: true},
 		},
 		{
-			name: "nested support file change", old: merge(base, tree("web/conf/nginx.conf", "v1")),
-			new:      merge(base, tree("web/conf/nginx.conf", "v2")),
-			manifest: manifestOf(merge(base, tree("web/conf/nginx.conf", "v1"))),
-			disk:     merge(base, tree("web/conf/nginx.conf", "v1")),
+			name: "support file change restarts the unit referring to it", old: merge(refBase, tree("web/conf/nginx.conf", "v1")),
+			new:      merge(refBase, tree("web/conf/nginx.conf", "v2")),
+			manifest: manifestOf(merge(refBase, tree("web/conf/nginx.conf", "v1"))),
+			disk:     merge(refBase, tree("web/conf/nginx.conf", "v1")),
 			want:     want{writes: []string{"web/conf/nginx.conf"}, restarts: []string{"a.service"}, reload: true},
+		},
+		{
+			name: "unreferenced support file change restarts nothing", old: merge(base, tree("web/notes.txt", "v1")),
+			new:      merge(base, tree("web/notes.txt", "v2")),
+			manifest: manifestOf(merge(base, tree("web/notes.txt", "v1"))),
+			disk:     merge(base, tree("web/notes.txt", "v1")),
+			want: want{writes: []string{"web/notes.txt"}, reload: true,
+				warnings: []string{"no quadlet file refers to this file"}},
+		},
+		{
+			name: "manual unit is deployed but not started", old: base,
+			new: merge(base, tree("lemonade.container", ctrManual)), manifest: manifestOf(base), disk: base,
+			want: want{writes: []string{"lemonade.container"}, reload: true},
+		},
+		{
+			name:     "changed manual unit is restarted only if running",
+			old:      merge(base, tree("lemonade.container", ctrManual)),
+			new:      merge(base, tree("lemonade.container", ctrManual+"Environment=X=1\n")),
+			manifest: manifestOf(merge(base, tree("lemonade.container", ctrManual))),
+			disk:     merge(base, tree("lemonade.container", ctrManual)),
+			want:     want{writes: []string{"lemonade.container"}, tryRestarts: []string{"lemonade.service"}, reload: true},
+		},
+		{
+			name: "build is never started", old: base,
+			new: merge(base, tree("app.build", buildApp, "Containerfile", "FROM x")), manifest: manifestOf(base), disk: base,
+			want: want{writes: []string{"Containerfile", "app.build"}, reload: true},
+		},
+		{
+			name:     "changed build and its Containerfile restart nothing",
+			old:      merge(base, tree("app.build", buildApp, "Containerfile", "FROM x")),
+			new:      merge(base, tree("app.build", "[Build]\nPull=newer\n"+buildApp, "Containerfile", "FROM y")),
+			manifest: manifestOf(merge(base, tree("app.build", buildApp, "Containerfile", "FROM x"))),
+			disk:     merge(base, tree("app.build", buildApp, "Containerfile", "FROM x")),
+			want:     want{writes: []string{"Containerfile", "app.build"}, reload: true},
+		},
+		{
+			name: "removed manual unit is stopped", old: merge(base, tree("lemonade.container", ctrManual)),
+			new: base, manifest: manifestOf(merge(base, tree("lemonade.container", ctrManual))),
+			disk: merge(base, tree("lemonade.container", ctrManual)),
+			want: want{deletes: []string{"lemonade.container"}, stops: []string{"lemonade.service"}, reload: true},
+		},
+		{
+			name: "failed manual unit is retried as a try-restart", old: merge(base, tree("lemonade.container", ctrManual)),
+			new: merge(base, tree("lemonade.container", ctrManual)), manifest: manifestOf(merge(base, tree("lemonade.container", ctrManual))),
+			disk:  merge(base, tree("lemonade.container", ctrManual)),
+			state: PlanState{FailedUnits: []string{"lemonade.service"}},
+			want:  want{tryRestarts: []string{"lemonade.service"}, reload: true},
+		},
+		{
+			name: "removing [Install] keeps the unit as is, restarting it if running",
+			old:  tree("a.container", ctrA), new: tree("a.container", ctrManual),
+			manifest: manifestOf(tree("a.container", ctrA)), disk: tree("a.container", ctrA),
+			want: want{writes: []string{"a.container"}, tryRestarts: []string{"a.service"}, reload: true},
+		},
+		{
+			name: "adding [Install] starts the unit",
+			old:  tree("a.container", ctrManual), new: tree("a.container", ctrA),
+			manifest: manifestOf(tree("a.container", ctrManual)), disk: tree("a.container", ctrManual),
+			want: want{writes: []string{"a.container"}, restarts: []string{"a.service"}, reload: true},
 		},
 		{
 			name: "unknown old tree with non-empty manifest", old: nil,
@@ -217,7 +285,7 @@ func TestMakePlan(t *testing.T) {
 		},
 		{
 			name: "unit new since old but already deployed is restarted", old: tree("a.container", ctrA),
-			new: tree("a.container", ctrA, "b.container", "[Container]\nImage=b:2\n"),
+			new: tree("a.container", ctrA, "b.container", "[Container]\nImage=b:2\n"+wantedBy),
 			// an interrupted apply of an intermediate commit wrote and possibly started b
 			manifest: manifestOf(tree("a.container", ctrA, "b.container", ctrB)),
 			disk:     tree("a.container", ctrA, "b.container", ctrB),
@@ -249,7 +317,7 @@ func TestMakePlan(t *testing.T) {
 			new:      tree("a/a.container", ctrA, "README.md", "hi"),
 			manifest: manifestOf(tree("a/a.container", ctrA)), disk: tree("a/a.container", ctrA),
 			want: want{writes: []string{"README.md"}, reload: true,
-				warnings: []string{"support file has no directory with quadlet files"}},
+				warnings: []string{"no quadlet file refers to this file"}},
 		},
 	}
 
@@ -266,6 +334,7 @@ func TestMakePlan(t *testing.T) {
 			eq(t, "stops", p.Stops, tc.want.stops)
 			eq(t, "starts", p.Starts, tc.want.starts)
 			eq(t, "restarts", p.Restarts, tc.want.restarts)
+			eq(t, "try-restarts", p.TryRestarts, tc.want.tryRestarts)
 			wantPS := tc.want.pendingStops
 			if wantPS == nil {
 				wantPS = tc.want.stops
@@ -301,7 +370,7 @@ func TestMakePlan(t *testing.T) {
 }
 
 func (w want) isEmpty() bool {
-	return len(w.writes)+len(w.deletes)+len(w.adopt)+len(w.stops)+len(w.starts)+len(w.restarts) == 0 && !w.reload
+	return len(w.writes)+len(w.deletes)+len(w.adopt)+len(w.stops)+len(w.starts)+len(w.restarts)+len(w.tryRestarts) == 0 && !w.reload
 }
 
 func TestMakePlanCommitErrors(t *testing.T) {

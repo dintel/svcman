@@ -22,7 +22,9 @@ import (
 type Manager interface {
 	Reload(ctx context.Context) error
 	Stop(ctx context.Context, units []string) (map[string]error, error)
-	StartOrRestart(ctx context.Context, start, restart []string) (map[string]error, error)
+	// StartOrRestart starts start, restarts restart, and restarts tryRestart only if they
+	// are running (systemd's try-restart: a stopped unit stays stopped).
+	StartOrRestart(ctx context.Context, start, restart, tryRestart []string) (map[string]error, error)
 	Close()
 }
 
@@ -109,8 +111,9 @@ func (d *DBus) Stop(ctx context.Context, units []string) (map[string]error, erro
 	return d.run(ctx, []job{{units: units, submit: conn.StopUnitContext, ignoreNoSuchUnit: true}})
 }
 
-// StartOrRestart starts the units in start and restarts the units in restart.
-func (d *DBus) StartOrRestart(ctx context.Context, start, restart []string) (map[string]error, error) {
+// StartOrRestart starts the units in start, restarts the units in restart and try-restarts
+// the units in tryRestart.
+func (d *DBus) StartOrRestart(ctx context.Context, start, restart, tryRestart []string) (map[string]error, error) {
 	conn, err := d.connection()
 	if err != nil {
 		return map[string]error{}, err
@@ -118,6 +121,7 @@ func (d *DBus) StartOrRestart(ctx context.Context, start, restart []string) (map
 	return d.run(ctx, []job{
 		{units: start, submit: conn.StartUnitContext},
 		{units: restart, submit: conn.RestartUnitContext},
+		{units: tryRestart, submit: conn.TryRestartUnitContext},
 	})
 }
 

@@ -216,7 +216,15 @@ func cmdValidate(_ context.Context, e env, _ string, args []string) error {
 	_, _ = fmt.Fprintf(e.stdout, "%d files (%d quadlet, %d drop-in, %d support), %d units",
 		len(tree), counts[quadlet.KindQuadlet], dropIns, counts[quadlet.KindSupport]+counts[quadlet.KindMarker], len(units))
 	if len(units) > 0 {
-		_, _ = fmt.Fprintf(e.stdout, ": %s", strings.Join(units, " "))
+		// units svcman doesn't start are marked with their policy
+		shown := make([]string, len(units))
+		for i, u := range units {
+			shown[i] = u
+			if pol := rep.Policies[u]; pol != quadlet.PolicyAuto {
+				shown[i] += " (" + pol.String() + ")"
+			}
+		}
+		_, _ = fmt.Fprintf(e.stdout, ": %s", strings.Join(shown, ", "))
 	}
 	_, _ = fmt.Fprintf(e.stdout, "\n%d errors, %d warnings\n", len(errs), len(rep.Warnings))
 
