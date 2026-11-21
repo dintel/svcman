@@ -53,11 +53,11 @@ func (r *itRepo) tree(files map[string]string) plumbing.Hash {
 	sub := map[string]map[string]string{}
 	var entries []object.TreeEntry
 	for p, data := range files {
-		if i := strings.IndexByte(p, '/'); i >= 0 {
-			if sub[p[:i]] == nil {
-				sub[p[:i]] = map[string]string{}
+		if before, after, ok := strings.Cut(p, "/"); ok {
+			if sub[before] == nil {
+				sub[before] = map[string]string{}
 			}
-			sub[p[:i]][p[i+1:]] = data
+			sub[before][after] = data
 			continue
 		}
 		o := r.st.NewEncodedObject()

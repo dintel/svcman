@@ -157,8 +157,7 @@ func (s *Syncer) Sync(ctx context.Context) (string, error) {
 		return "", err
 	}
 	sha, err := s.sync(ctx, auth)
-	var le *localError
-	if errors.As(err, &le) {
+	if _, ok := errors.AsType[*localError](err); ok {
 		s.log.Warn("local clone unusable, re-cloning", "dir", s.dir, "err", err)
 		if rmErr := s.reset(); rmErr != nil {
 			return "", rmErr
@@ -180,12 +179,10 @@ func (s *Syncer) sync(ctx context.Context, auth transport.AuthMethod) (string, e
 		Tags:       git.NoTags,
 		Force:      true,
 	})
-	var nomatch git.NoMatchingRefSpecError
-	switch {
-	case err == nil, errors.Is(err, git.NoErrAlreadyUpToDate):
-	case errors.As(err, &nomatch):
-		return "", fmt.Errorf("fetch: branch %q not found on remote", s.opts.Repo.Branch)
-	default:
+	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+		if _, ok := errors.AsType[git.NoMatchingRefSpecError](err); ok {
+			return "", fmt.Errorf("fetch: branch %q not found on remote", s.opts.Repo.Branch)
+		}
 		return "", fmt.Errorf("fetch: %w", err)
 	}
 

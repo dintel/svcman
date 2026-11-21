@@ -142,9 +142,6 @@ func fmtTime(t, now time.Time) string {
 	if t.IsZero() {
 		return "never"
 	}
-	ago := now.Sub(t).Truncate(time.Second)
-	if ago < 0 {
-		ago = 0
-	}
+	ago := max(now.Sub(t).Truncate(time.Second), 0)
 	return fmt.Sprintf("%s (%s ago)", t.Format(time.RFC3339), ago)
 }

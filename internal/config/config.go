@@ -260,9 +260,9 @@ func checkRepoPath(p string) error {
 	if strings.HasPrefix(p, "/") {
 		return fmt.Errorf("%q must be relative", p)
 	}
-	for _, part := range strings.Split(p, "/") {
+	for part := range strings.SplitSeq(p, "/") {
 		if part == ".." {
-			return fmt.Errorf("%q must not contain ..", p)
+			return fmt.Errorf("%q must not contain a .. component", p)
 		}
 	}
 	return nil

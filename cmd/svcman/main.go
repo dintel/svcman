@@ -118,8 +118,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	e := env{stdin: stdin, stdout: stdout, stderr: stderr, log: logger}
 	if err := cmd.run(ctx, e, configPath, fs.Args()); err != nil {
 		_, _ = fmt.Fprintf(stderr, "svcman %s: %v\n", cmd.name, err)
-		var ue usageError
-		if errors.As(err, &ue) {
+		if _, ok := errors.AsType[usageError](err); ok {
 			fs.Usage()
 			return exitUsage
 		}

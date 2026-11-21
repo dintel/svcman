@@ -27,18 +27,16 @@ const (
 
 // KindOf returns the kind of an error returned by MakePlan or Apply.
 func KindOf(err error) Kind {
-	var ce *CommitError
-	var he *HostError
-	switch {
-	case err == nil:
+	if err == nil {
 		return KindNone
-	case errors.As(err, &ce):
-		return KindCommit
-	case errors.As(err, &he):
-		return KindHost
-	default:
-		return KindTransient
 	}
+	if _, ok := errors.AsType[*CommitError](err); ok {
+		return KindCommit
+	}
+	if _, ok := errors.AsType[*HostError](err); ok {
+		return KindHost
+	}
+	return KindTransient
 }
 
 // Result describes what an Apply did.
@@ -137,8 +135,7 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, m *Manifest, savePending f
 
 	// 3. files
 	fileErr := a.applyFiles(p, m, &res)
-	var fe *faultError
-	if errors.As(fileErr, &fe) {
+	if _, ok := errors.AsType[*faultError](fileErr); ok {
 		return fail(fileErr)
 	}
 

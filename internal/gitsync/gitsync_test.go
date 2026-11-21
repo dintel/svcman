@@ -81,11 +81,11 @@ func (r *srcRepo) tree(files map[string]entry) plumbing.Hash {
 	sub := map[string]map[string]entry{}
 	var entries []object.TreeEntry
 	for p, e := range files {
-		if i := strings.IndexByte(p, '/'); i >= 0 {
-			if sub[p[:i]] == nil {
-				sub[p[:i]] = map[string]entry{}
+		if before, after, ok := strings.Cut(p, "/"); ok {
+			if sub[before] == nil {
+				sub[before] = map[string]entry{}
 			}
-			sub[p[:i]][p[i+1:]] = e
+			sub[before][after] = e
 			continue
 		}
 		mode := e.mode
@@ -289,8 +289,7 @@ func TestSyncErrors(t *testing.T) {
 	t.Run("missing repo is not a local error", func(t *testing.T) {
 		s := newSyncer(t, t.TempDir(), testScheme+"://host/missing.git", "main", map[string]*srcRepo{urlA: src})
 		_, err := s.Sync(context.Background())
-		var le *localError
-		if err == nil || errors.As(err, &le) {
+		if _, local := errors.AsType[*localError](err); err == nil || local {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -361,8 +360,8 @@ func TestFilesCommitErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := s.Files(c.String(), tt.path)
-			var ce *CommitError
-			if !errors.As(err, &ce) {
+			ce, ok := errors.AsType[*CommitError](err)
+			if !ok {
 				t.Fatalf("err = %v, want *CommitError", err)
 			}
 			if len(ce.Issues) != len(tt.want) {
@@ -458,8 +457,8 @@ func TestFilesUnsafeNames(t *testing.T) {
 			mustSync(t, s)
 			for _, dir := range []string{"system", "."} {
 				got, err := s.Files(ch.String(), dir)
-				var ce *CommitError
-				if !errors.As(err, &ce) {
+				ce, ok := errors.AsType[*CommitError](err)
+				if !ok {
 					t.Fatalf("Files(%s) = %v, %v; want *CommitError", dir, keys(got), err)
 				}
 				if len(ce.Issues) != 1 || ce.Issues[0].File != "system" ||
@@ -685,8 +684,8 @@ func TestFilesCraftedTrees(t *testing.T) {
 			s := newSyncer(t, t.TempDir(), urlA, "main", map[string]*srcRepo{urlA: src})
 			mustSync(t, s)
 			got, err := s.Files(c.String(), tt.dir)
-			var ce *CommitError
-			if !errors.As(err, &ce) {
+			ce, ok := errors.AsType[*CommitError](err)
+			if !ok {
 				t.Fatalf("Files = %v, %v; want *CommitError", keys(got), err)
 			}
 			if len(ce.Issues) != 1 || ce.Issues[0] != tt.want {
@@ -706,13 +705,14 @@ func TestFilesSizeLimits(t *testing.T) {
 	mustSync(t, s)
 
 	_, err := s.Files(c.String(), "sys")
-	var ce *CommitError
-	if !errors.As(err, &ce) || len(ce.Issues) != 1 ||
+	ce, ok := errors.AsType[*CommitError](err)
+	if !ok || len(ce.Issues) != 1 ||
 		ce.Issues[0] != (quadlet.Issue{File: "sys/big.txt", Msg: "file is 100 bytes, over the 64 byte limit"}) {
 		t.Fatalf("per-file limit: err = %v", err)
 	}
 	_, err = s.Files(c.String(), "other")
-	if !errors.As(err, &ce) || len(ce.Issues) != 1 ||
+	ce, ok = errors.AsType[*CommitError](err)
+	if !ok || len(ce.Issues) != 1 ||
 		ce.Issues[0] != (quadlet.Issue{File: "other", Msg: "files are over the 100 byte total limit"}) {
 		t.Fatalf("total limit: err = %v", err)
 	}

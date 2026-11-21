@@ -269,8 +269,7 @@ func (w *Worker) recordSuccess(ctx context.Context, target, head string, res rec
 func (w *Worker) files(sha string) (quadlet.Tree, error) {
 	files, err := w.opts.Syncer.Files(sha, w.opts.RepoPath)
 	if err != nil {
-		var ce *gitsync.CommitError
-		if errors.As(err, &ce) {
+		if ce, ok := errors.AsType[*gitsync.CommitError](err); ok {
 			return nil, &reconcile.CommitError{Issues: ce.Issues}
 		}
 		return nil, err

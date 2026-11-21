@@ -200,8 +200,8 @@ func TestValidateErrors(t *testing.T) {
 		{"relative target", func(c *Config) { c.TargetDir = "etc/containers" }, "target_dir"},
 		{"relative state", func(c *Config) { c.StateDir = "state" }, "state_dir"},
 		{"absolute repo path", func(c *Config) { c.Repo.Path = "/system" }, "must be relative"},
-		{"dotdot repo path", func(c *Config) { c.Repo.Path = "system/../.." }, "must not contain .."},
-		{"leading dotdot", func(c *Config) { c.Repo.Path = "../x" }, "must not contain .."},
+		{"dotdot repo path", func(c *Config) { c.Repo.Path = "system/../.." }, "must not contain a .. component"},
+		{"leading dotdot", func(c *Config) { c.Repo.Path = "../x" }, "must not contain a .. component"},
 		{"empty repo path", func(c *Config) { c.Repo.Path = "" }, "repo.path"},
 	}
 	for _, tt := range tests {

@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 
@@ -320,8 +321,7 @@ func TestMakePlanCommitErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := MakePlan(tree("a.container", ctrA), tc.new, m, hostOf(tree("a.container", ctrA), m, tc.new),
 				PlanState{})
-			var ce *CommitError
-			if !errors.As(err, &ce) {
+			if _, ok := errors.AsType[*CommitError](err); !ok {
 				t.Fatalf("err = %v, want *CommitError", err)
 			}
 			if !strings.Contains(err.Error(), tc.msg) {
@@ -362,8 +362,7 @@ func TestMakePlanHostErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			disk := merge(tree("web/a.container", ctrA), tc.disk)
 			_, err := MakePlan(tree("web/a.container", ctrA), newTree, m, hostOf(disk, m, newTree), PlanState{})
-			var he *HostError
-			if !errors.As(err, &he) {
+			if _, ok := errors.AsType[*HostError](err); !ok {
 				t.Fatalf("err = %v, want *HostError", err)
 			}
 			if !strings.Contains(err.Error(), tc.msg) {
@@ -375,8 +374,7 @@ func TestMakePlanHostErrors(t *testing.T) {
 	t.Run("all host issues are reported", func(t *testing.T) {
 		disk := merge(tree("web/a.container", ctrA), tree("web/b.container", ctrA, "old/a.container", ctrA))
 		_, err := MakePlan(nil, newTree, m, hostOf(disk, m, newTree), PlanState{})
-		var he *HostError
-		if !errors.As(err, &he) || len(he.Issues) != 2 {
+		if he, ok := errors.AsType[*HostError](err); !ok || len(he.Issues) != 2 {
 			t.Fatalf("err = %v, want a HostError with 2 issues", err)
 		}
 	})
@@ -385,9 +383,7 @@ func TestMakePlanHostErrors(t *testing.T) {
 func merge(ts ...quadlet.Tree) quadlet.Tree {
 	res := quadlet.Tree{}
 	for _, t := range ts {
-		for k, v := range t {
-			res[k] = v
-		}
+		maps.Copy(res, t)
 	}
 	return res
 }
@@ -405,8 +401,7 @@ func TestMakePlanUnownedDropInMasks(t *testing.T) {
 	// same drop-in dir and conf name elsewhere in target_dir: quadlet uses only one of them
 	disk := merge(newTree, tree("other/a.container.d/10.conf", "[Container]\nEnvironment=A=2\n"))
 	_, err := MakePlan(newTree, newTree, m, hostOf(disk, m, newTree), PlanState{})
-	var he *HostError
-	if !errors.As(err, &he) || !strings.Contains(err.Error(),
+	if _, ok := errors.AsType[*HostError](err); !ok || !strings.Contains(err.Error(),
 		"other/a.container.d/10.conf: unmanaged drop-in has the same name as web/a.container.d/10.conf") {
 		t.Fatalf("err = %v, want a host error about the masking drop-in", err)
 	}

@@ -256,8 +256,7 @@ func (v *validator) checkFile(p string, data []byte) {
 
 	u, err := Parse(p, data)
 	if err != nil {
-		var pe *ParseError
-		if errors.As(err, &pe) {
+		if pe, ok := errors.AsType[*ParseError](err); ok {
 			v.errf(p, pe.Line, "%s", pe.Msg)
 		} else {
 			v.errf(p, 0, "%v", err)

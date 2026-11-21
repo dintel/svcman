@@ -195,12 +195,10 @@ func (d *DBus) run(ctx context.Context, jobs []job) (map[string]error, error) {
 // dbusErrorName returns the D-Bus error name of err, or "" if err is not an error
 // reply from the bus (e.g. a transport failure).
 func dbusErrorName(err error) string {
-	var v godbus.Error
-	if errors.As(err, &v) {
+	if v, ok := errors.AsType[godbus.Error](err); ok {
 		return v.Name
 	}
-	var p *godbus.Error
-	if errors.As(err, &p) && p != nil {
+	if p, ok := errors.AsType[*godbus.Error](err); ok && p != nil {
 		return p.Name
 	}
 	return ""
