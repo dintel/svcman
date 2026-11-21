@@ -1,7 +1,7 @@
 package quadlet
 
 import (
-	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -68,8 +68,8 @@ func TestAffectedUnits(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, warns := AffectedUnits(tt.paths, tree)
-			if !reflect.DeepEqual(got, tt.want) {
+			got, warns := AffectedUnits(tt.paths, Validate(tree))
+			if !slices.Equal(got, tt.want) {
 				t.Errorf("units = %v, want %v", got, tt.want)
 			}
 			if len(warns) != tt.warn {
@@ -84,8 +84,8 @@ func TestAffectedUnitsSupportWithoutQuadletDir(t *testing.T) {
 		"web/nginx.container": []byte(ctr),
 		"docs/README.md":      []byte("hi\n"),
 	}
-	got, warns := AffectedUnits([]string{"docs/README.md", "top.txt", "web/x.conf"}, tree)
-	if want := []string{"nginx.service"}; !reflect.DeepEqual(got, want) {
+	got, warns := AffectedUnits([]string{"docs/README.md", "top.txt", "web/x.conf"}, Validate(tree))
+	if want := []string{"nginx.service"}; !slices.Equal(got, want) {
 		t.Errorf("units = %v, want %v", got, want)
 	}
 	if len(warns) != 2 || warns[0].File != "docs/README.md" || warns[1].File != "top.txt" {
@@ -99,14 +99,14 @@ func TestAffectedUnitsPrefixNotOwnBase(t *testing.T) {
 		"foo.container":     []byte(ctr),
 		"foo-bar.container": []byte(ctr),
 	}
-	got, _ := AffectedUnits([]string{"foo-.container.d/x.conf"}, tree)
-	if want := []string{"foo-bar.service"}; !reflect.DeepEqual(got, want) {
+	got, _ := AffectedUnits([]string{"foo-.container.d/x.conf"}, Validate(tree))
+	if want := []string{"foo-bar.service"}; !slices.Equal(got, want) {
 		t.Errorf("units = %v, want %v", got, want)
 	}
 }
 
 func TestAffectedUnitsEmptyTree(t *testing.T) {
-	got, warns := AffectedUnits([]string{"a.container", "container.d/x.conf", "x.yaml"}, Tree{})
+	got, warns := AffectedUnits([]string{"a.container", "container.d/x.conf", "x.yaml"}, Validate(Tree{}))
 	if len(got) != 0 {
 		t.Errorf("units = %v, want none", got)
 	}

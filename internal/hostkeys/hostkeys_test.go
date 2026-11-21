@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -181,6 +182,32 @@ func TestScanNoCommonAlgorithm(t *testing.T) {
 	_, err := Scan(context.Background(), addr, []string{ssh.KeyAlgoECDSA256}, 5*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "offered none") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestScanDroppedConnectionFails(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var accepted atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			_ = c.Close()
+		}
+	}()
+	_, err = Scan(context.Background(), ln.Addr().String(), []string{ssh.KeyAlgoED25519}, 5*time.Second)
+	if !errors.Is(err, errDropped) {
+		t.Fatalf("err = %v, want a dropped-connection error", err)
+	}
+	if n := accepted.Load(); n != 2 {
+		t.Errorf("connections = %d, want 2 (one retry)", n)
 	}
 }
 

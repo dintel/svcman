@@ -107,7 +107,7 @@ A prefix drop-in that matches no unit is a warning. Podman's quadlet generator r
    install -m 0644 dist/svcman.service /etc/systemd/system/svcman.service
    systemctl daemon-reload
    systemctl enable --now svcman
-   systemctl status svcman      # STATUS shows e.g. "applied abc1234 (0 unit errors, 0 warnings)"
+   systemctl status svcman      # STATUS shows e.g. "applied abc1234", or "applied abc1234 (1 unit error)"
    ```
 
 The unit creates `/var/lib/svcman` (`StateDirectory=`) and `/etc/containers/systemd` (`ConfigurationDirectory=`), and hardens the service with `ProtectSystem=strict`.
@@ -118,7 +118,7 @@ The unit creates `/var/lib/svcman` (`StateDirectory=`) and `/etc/containers/syst
 
 | Key | Default | Notes |
 |---|---|---|
-| `repo.url` | required | `ssh://…`, scp-style `git@host:org/repo.git`, or `https://…`. Local paths and `file://` are rejected |
+| `repo.url` | required | `ssh://…`, scp-style `git@host:org/repo.git`, or `https://…`. Everything else is rejected: `http://`, `git://`, `file://` and any other scheme, local paths, and scp-style URLs with a one-letter host (read as a Windows drive letter) |
 | `repo.branch` | `main` | branch to deploy |
 | `repo.path` | `.` | directory in the repo mirrored into `target_dir`; relative, no `..` |
 | `repo.auth.ssh_key_file` | | private key, ssh URLs only |
@@ -128,7 +128,7 @@ The unit creates `/var/lib/svcman` (`StateDirectory=`) and `/etc/containers/syst
 | `webhook.listen` | (off) | e.g. `127.0.0.1:8080` |
 | `webhook.secret_file` | | HMAC secret; required when `listen` is set |
 | `target_dir` | `/etc/containers/systemd` | absolute. Changing it requires editing `ConfigurationDirectory=` in the unit |
-| `state_dir` | `/var/lib/svcman` | absolute; holds `repo.git`, `known_hosts`, `manifest.json`, `state.json` |
+| `state_dir` | `/var/lib/svcman` | absolute; holds `repo.git`, `known_hosts`, `manifest.json`, `state.json`. Changing it requires editing `StateDirectory=` (or adding the path to `ReadWritePaths=`) in the unit |
 
 svcman warns (but starts) if the config or a secret file is group- or world-readable, or lives under `/root` or `/home`.
 
@@ -142,7 +142,19 @@ svcman validate system/
 
 It prints every error as `file:line: message`, warnings separately, and a summary of the files and units found. It exits 1 on errors, 0 otherwise (warnings alone don't fail).
 
-[`dist/validate.yml`](dist/validate.yml) is an example GitHub/Forgejo Actions workflow. Copy it to `.github/workflows/` or `.forgejo/workflows/`, pin the svcman version your hosts run, and make the check required on `main`.
+[`dist/validate.yml`](dist/validate.yml) is an example GitHub/Forgejo Actions workflow. Copy it to `.github/workflows/` or `.forgejo/workflows/`, replace the `@vX.Y.Z` placeholder in its `go install` line with the svcman version your hosts run (it won't install as is), and make the check required on `main`.
+
+## Commands
+
+```
+svcman run        [-config path]   run the sync daemon (what the systemd unit starts)
+svcman trust-host [-config path]   scan and confirm the repo's SSH host keys
+svcman status     [-config path]   print the last reconcile state
+svcman validate   <dir>            validate a quadlet directory (for CI)
+svcman version                     print the version (also --version, -version)
+```
+
+`-config` defaults to `/etc/svcman/config.yaml`. `svcman help` or `svcman <command> -h` prints usage. Exit codes: 0 on success, 1 on an error (including validation errors and declined host keys), 2 on wrong usage (unknown command, bad flags or arguments).
 
 ## Status
 
@@ -174,7 +186,7 @@ Polling alone works fine. A webhook only makes syncs immediate after a push.
    - GitHub: verified via `X-Hub-Signature-256`
    - Forgejo/Gitea: verified via `X-Forgejo-Signature` / `X-Gitea-Signature`
 
-A valid signature returns 202 and triggers a sync; a bad or missing one returns 401. The payload is not used for anything else: svcman always fetches the configured branch itself.
+A valid signature returns 202 and triggers a sync; a bad or missing one returns 401. Request bodies are limited to 1 MiB; a larger one returns 413 (forge push payloads are far smaller). The payload is not used for anything else: svcman always fetches the configured branch itself.
 
 ## Security
 
@@ -187,6 +199,7 @@ A valid signature returns 202 and triggers a sync; a bad or missing one returns 
 ## Operations
 
 - **Failed units are retried on every run.** A unit that fails to start or restart is recorded as a unit error (shown in `svcman status`) and started again on the next poll. Quadlet generator errors show up the same way, as "unit not found"; the generator's own message is in the journal (`journalctl -b | grep quadlet`).
+- **A unit that won't stop blocks the apply.** When a removed or renamed unit fails to stop, svcman keeps its file (deleting it would leave the service running without a unit), reports a host conflict and retries the stop on every run.
 - **Unowned files on the host.** Files in `target_dir` that svcman didn't write are left alone. An unowned drop-in that applies to a managed unit is shown as a warning. It blocks applying (retried every run) if it sets `ServiceName=`, or if an unowned quadlet file collides with a managed one by base filename or unit name. A new repo file that already exists on disk with different content also blocks until it's removed; identical content is adopted.
 - **Removing every service.** A commit that would leave zero units while svcman manages some is rejected, as a guard against an accidental mass deletion. To remove everything on purpose, commit a `.svcman-allow-empty` file at the top of `repo.path`.
 - **Lost state.** If `state.json` is lost, or the last applied commit is gone after a force-push, svcman restarts every managed unit on the next run, since it can't tell what changed.

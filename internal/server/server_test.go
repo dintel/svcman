@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +26,7 @@ func sign(secret, body string) string {
 func newTestServer(t *testing.T) (*Server, *atomic.Int32) {
 	t.Helper()
 	var n atomic.Int32
-	s, err := New("127.0.0.1:0", []byte(testSecret), func() { n.Add(1) }, nil)
+	s, err := New("127.0.0.1:0", nil, []byte(testSecret), func() { n.Add(1) }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,10 +45,10 @@ func do(t *testing.T, s *Server, method, path, body string, hdr map[string]strin
 }
 
 func TestNewValidation(t *testing.T) {
-	if _, err := New(":0", nil, func() {}, nil); err == nil {
+	if _, err := New(":0", nil, nil, func() {}, nil); err == nil {
 		t.Error("empty secret accepted")
 	}
-	if _, err := New(":0", []byte("x"), nil, nil); err == nil {
+	if _, err := New(":0", nil, []byte("x"), nil, nil); err == nil {
 		t.Error("nil trigger accepted")
 	}
 }
@@ -190,7 +191,7 @@ func TestServeAndShutdown(t *testing.T) {
 }
 
 func TestRunListenError(t *testing.T) {
-	s, err := New("256.0.0.1:bad", []byte(testSecret), func() {}, nil)
+	s, err := New("256.0.0.1:bad", nil, []byte(testSecret), func() {}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,11 +201,39 @@ func TestRunListenError(t *testing.T) {
 }
 
 func TestRunShutdown(t *testing.T) {
-	s, _ := newTestServer(t)
+	// find a free port, then let Run listen on it
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := free.Addr().String()
+	_ = free.Close()
+	s, err := New(addr, nil, []byte(testSecret), func() {}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
-	time.Sleep(50 * time.Millisecond)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			_ = c.Close()
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("Run returned before listening: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Run never listened on %s: %v", addr, err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
 	cancel()
 	select {
 	case err := <-done:
@@ -213,5 +242,62 @@ func TestRunShutdown(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after cancel")
+	}
+	if c, err := net.Dial("tcp", addr); err == nil {
+		_ = c.Close()
+		t.Fatal("still listening after shutdown")
+	}
+}
+
+func TestRunWithListener(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n atomic.Int32
+	s, err := New("unused:1", ln, []byte(testSecret), func() { n.Add(1) }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		"http://"+ln.Addr().String()+Path, strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Gitea-Signature", sign(testSecret, "{}"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted || n.Load() != 1 {
+		t.Fatalf("status = %d, triggers = %d", resp.StatusCode, n.Load())
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+// errReader fails every read with a non-size error.
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
+
+func TestBodyReadError(t *testing.T) {
+	s, n := newTestServer(t)
+	req := httptest.NewRequest(http.MethodPost, Path, errReader{})
+	req.Header.Set("X-Hub-Signature-256", "sha256="+sign(testSecret, ""))
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	if n.Load() != 0 {
+		t.Fatal("triggered on a failed body read")
 	}
 }

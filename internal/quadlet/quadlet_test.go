@@ -72,9 +72,6 @@ func TestDefaultUnitNames(t *testing.T) {
 	if !reflect.DeepEqual(r.Units, want) {
 		t.Errorf("units:\n got %v\nwant %v", r.Units, want)
 	}
-	if !reflect.DeepEqual(UnitNames(tree), want) {
-		t.Error("UnitNames differs from Validate")
-	}
 	if got := len(r.UnitList()); got != len(want) {
 		t.Errorf("UnitList = %d", got)
 	}
@@ -311,9 +308,6 @@ func TestIssueString(t *testing.T) {
 	}
 	if s := (Issue{File: "a", Msg: "m"}).String(); s != "a: m" {
 		t.Error(s)
-	}
-	if KindPrefixDropIn.String() != "prefix drop-in" || KindSupport.String() != "support" {
-		t.Error("Kind.String")
 	}
 }
 

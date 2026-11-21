@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
-	"path/filepath"
-	"sort"
+	"slices"
+
+	"github.com/dima/svcman/internal/fsutil"
 )
 
 // ManifestFile is the manifest's name inside state_dir.
@@ -42,7 +44,7 @@ func (m *Manifest) Units() []string {
 			set[u] = true
 		}
 	}
-	return sortedKeys(set)
+	return slices.Sorted(maps.Keys(set))
 }
 
 // Clone returns a deep copy.
@@ -73,66 +75,24 @@ func LoadManifest(path string) (*Manifest, error) {
 	return m, nil
 }
 
-// Save writes the manifest to path atomically.
+// Save writes the manifest to path atomically (mode 0600).
 func (m *Manifest) Save(path string) error {
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode manifest: %w", err)
 	}
-	return WriteJSONFile(path, append(data, '\n'))
+	return fsutil.WriteFile(path, append(data, '\n'), 0o600, "")
 }
 
-// WriteJSONFile atomically replaces path with data (mode 0600): temp file in the same
-// directory, fsync, rename, then fsync of the directory.
-func WriteJSONFile(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write %s: %w", tmpName, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync %s: %w", tmpName, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", tmpName, err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename to %s: %w", path, err)
-	}
-	return syncDir(dir)
-}
-
-// syncDir fsyncs a directory so a rename in it is durable.
-func syncDir(dir string) error {
-	d, err := os.Open(dir) //nolint:gosec // our own state/target directory
-	if err != nil {
-		return fmt.Errorf("open %s: %w", dir, err)
-	}
-	defer func() { _ = d.Close() }()
-	if err := d.Sync(); err != nil {
-		return fmt.Errorf("sync %s: %w", dir, err)
-	}
-	return nil
+// Equal reports whether m and o list the same files with the same hashes and units.
+func (m *Manifest) Equal(o *Manifest) bool {
+	return maps.EqualFunc(m.Files, o.Files, func(a, b FileEntry) bool {
+		return a.SHA256 == b.SHA256 && slices.Equal(a.Units, b.Units)
+	})
 }
 
 // Hash returns the hex sha256 of data, the form stored in the manifest.
 func Hash(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
-}
-
-func sortedKeys(set map[string]bool) []string {
-	res := make([]string, 0, len(set))
-	for k := range set {
-		res = append(res, k)
-	}
-	sort.Strings(res)
-	return res
 }

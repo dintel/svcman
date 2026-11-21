@@ -3,7 +3,9 @@ package reconcile
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -93,7 +95,7 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 	hostIssues, p.Warnings = checkUnowned(rep, host.Unowned, p.Warnings)
 
 	// files
-	for _, rel := range sortedPaths(newTree) {
+	for _, rel := range sortedKeys(newTree) {
 		want := Hash(newTree[rel])
 		entry := FileEntry{SHA256: want}
 		if u, ok := rep.Units[rel]; ok {
@@ -115,13 +117,13 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 			p.Writes = append(p.Writes, rel)
 		}
 	}
-	for _, rel := range sortedPaths(m.Files) {
+	for _, rel := range sortedKeys(m.Files) {
 		if _, ok := newTree[rel]; !ok {
 			p.Deletes = append(p.Deletes, rel)
 		}
 	}
 	if len(hostIssues) > 0 {
-		sortIssues(hostIssues)
+		quadlet.SortIssues(hostIssues)
 		return nil, &HostError{Issues: hostIssues}
 	}
 
@@ -150,7 +152,7 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 		for _, rel := range append(append([]string{}, p.Writes...), p.Deletes...) {
 			changed[rel] = true
 		}
-		affected, warns := quadlet.AffectedUnits(sortedKeys(changed), newTree)
+		affected, warns := quadlet.AffectedUnits(sortedKeys(changed), rep)
 		p.Warnings = append(p.Warnings, warns...)
 		for _, u := range affected {
 			restarts[u] = true
@@ -179,8 +181,16 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 			restarts[u] = true
 		}
 	}
+	// A unit both to start and to restart is restarted when a previous apply may have
+	// started it (it's in the manifest), since starting an active unit is a no-op and its
+	// new config would never apply. A unit svcman never deployed is only started.
 	for u := range restarts {
-		if starts[u] || stops[u] {
+		switch {
+		case stops[u]:
+			delete(restarts, u)
+		case starts[u] && manifestSet[u]:
+			delete(starts, u)
+		case starts[u]:
 			delete(restarts, u)
 		}
 	}
@@ -191,7 +201,7 @@ func MakePlan(old, newTree quadlet.Tree, m *Manifest, host HostView, st PlanStat
 	// pending restarts mean an apply was interrupted, possibly after writing files but
 	// before its reload, so reload again before restarting
 	p.Reload = len(diff) > 0 || len(p.Writes) > 0 || len(p.Deletes) > 0 || len(st.PendingRestarts) > 0
-	sortIssues(p.Warnings)
+	quadlet.SortIssues(p.Warnings)
 	return p, nil
 }
 
@@ -214,7 +224,7 @@ func checkUnowned(rep *quadlet.Report, unowned quadlet.Tree, warnings []quadlet.
 	sort.Slice(desired, func(a, b int) bool { return desired[a].Path < desired[b].Path })
 
 	unownedRep := quadlet.Validate(unowned)
-	for _, rel := range sortedPaths(unowned) {
+	for _, rel := range sortedKeys(unowned) {
 		f := quadlet.Classify(rel)
 		if f.Kind == quadlet.KindQuadlet {
 			if d, ok := desiredBase[path.Base(rel)]; ok {
@@ -276,13 +286,8 @@ func diffPaths(old, newTree quadlet.Tree) []string {
 	return sortedKeys(set)
 }
 
-func sortedPaths[V any](m map[string]V) []string {
-	res := make([]string, 0, len(m))
-	for k := range m {
-		res = append(res, k)
-	}
-	sort.Strings(res)
-	return res
+func sortedKeys[V any](m map[string]V) []string {
+	return slices.Sorted(maps.Keys(m))
 }
 
 func toSet(xs []string) map[string]bool {
@@ -291,13 +296,4 @@ func toSet(xs []string) map[string]bool {
 		s[x] = true
 	}
 	return s
-}
-
-func sortIssues(is []quadlet.Issue) {
-	sort.SliceStable(is, func(a, b int) bool {
-		if is[a].File != is[b].File {
-			return is[a].File < is[b].File
-		}
-		return is[a].Line < is[b].Line
-	})
 }

@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/dima/svcman/internal/config"
+	"github.com/dima/svcman/internal/fsutil"
 )
 
 // KnownHostsFile is the file name of the known_hosts file inside state_dir.
@@ -81,7 +83,8 @@ func Address(host string, port int) string {
 // Scan connects to addr once per algorithm, restricting the negotiation to that
 // algorithm, and returns the distinct host keys the server presented. The
 // handshake is aborted as soon as the key is received, before authentication.
-// Algorithms the server doesn't offer are skipped. timeout bounds each attempt
+// Algorithms the server doesn't offer are skipped; a connection the server drops
+// is retried once and then fails the scan. timeout bounds each attempt
 // (DefaultDialTimeout when zero).
 func Scan(ctx context.Context, addr string, algorithms []string, timeout time.Duration) ([]ssh.PublicKey, error) {
 	if timeout == 0 {
@@ -91,6 +94,11 @@ func Scan(ctx context.Context, addr string, algorithms []string, timeout time.Du
 	seen := map[string]bool{}
 	for _, algo := range algorithms {
 		key, err := scanOne(ctx, addr, algo, timeout)
+		if errors.Is(err, errDropped) {
+			// a server may drop a connection for reasons of its own; one retry tells that
+			// apart from a server that refuses every attempt
+			key, err = scanOne(ctx, addr, algo, timeout)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -142,20 +150,23 @@ func scanOne(ctx context.Context, addr, algo string, timeout time.Duration) (ssh
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, fmt.Errorf("scan %s (%s): %w", addr, algo, ctxErr)
 	}
-	if err != nil && isNegotiationError(err) {
-		return nil, nil
+	if err != nil && strings.Contains(err.Error(), "no common algorithm") {
+		return nil, nil // the server doesn't offer algo
+	}
+	if err != nil && isDropped(err) {
+		return nil, fmt.Errorf("scan %s (%s): %w: %w", addr, algo, errDropped, err)
 	}
 	return nil, fmt.Errorf("scan %s (%s): %w", addr, algo, err)
 }
 
-// isNegotiationError reports whether the handshake failed because the server
-// doesn't offer the requested algorithm. Servers commonly just drop the
-// connection in that case, so EOF and connection resets count too.
-func isNegotiationError(err error) bool {
-	msg := err.Error()
-	return strings.Contains(msg, "no common algorithm") ||
-		errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
-		strings.Contains(msg, "connection reset")
+// errDropped marks a handshake the server ended without saying why. It's not taken as
+// "algorithm not offered": that would silently leave a key type out of the trusted set.
+var errDropped = errors.New("connection dropped during key exchange")
+
+// isDropped reports whether the server closed or reset the connection.
+func isDropped(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
+		strings.Contains(err.Error(), "connection reset")
 }
 
 // Fingerprint formats a key as "<type> SHA256:<hash>", the hash being the same
@@ -256,31 +267,7 @@ func WriteFile(path string, data []byte) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // state_dir is world-readable by design
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write %s: %w", tmpName, err)
-	}
-	if err := tmp.Chmod(0o644); err != nil { //nolint:gosec // known_hosts holds public keys
-		_ = tmp.Close()
-		return fmt.Errorf("chmod %s: %w", tmpName, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync %s: %w", tmpName, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", tmpName, err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename to %s: %w", path, err)
-	}
-	return nil
+	return fsutil.WriteFile(path, data, 0o644, "")
 }
 
 // Options configures Trust.
@@ -289,10 +276,6 @@ type Options struct {
 	StateDir string
 	In       io.Reader
 	Out      io.Writer
-	// Algorithms to scan; Algorithms when nil.
-	Algorithms []string
-	// Timeout per connection attempt; DefaultDialTimeout when zero.
-	Timeout time.Duration
 }
 
 // ErrDeclined is returned by Trust when the operator doesn't confirm the keys.
@@ -306,12 +289,8 @@ func Trust(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
-	algos := opts.Algorithms
-	if algos == nil {
-		algos = Algorithms
-	}
 	addr := Address(host, port)
-	keys, err := Scan(ctx, addr, algos, opts.Timeout)
+	keys, err := Scan(ctx, addr, Algorithms, DefaultDialTimeout)
 	if err != nil {
 		return err
 	}
@@ -351,21 +330,15 @@ func Trust(ctx context.Context, opts Options) error {
 
 // sameKeys reports whether a and b hold the same set of keys.
 func sameKeys(a, b []ssh.PublicKey) bool {
-	set := map[string]bool{}
-	for _, k := range a {
-		set[string(k.Marshal())] = true
+	return slices.Equal(marshalled(a), marshalled(b))
+}
+
+// marshalled returns the sorted, de-duplicated wire forms of keys.
+func marshalled(keys []ssh.PublicKey) []string {
+	res := make([]string, 0, len(keys))
+	for _, k := range keys {
+		res = append(res, string(k.Marshal()))
 	}
-	other := map[string]bool{}
-	for _, k := range b {
-		other[string(k.Marshal())] = true
-	}
-	if len(set) != len(other) {
-		return false
-	}
-	for k := range set {
-		if !other[k] {
-			return false
-		}
-	}
-	return true
+	slices.Sort(res)
+	return slices.Compact(res)
 }

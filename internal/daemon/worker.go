@@ -59,12 +59,11 @@ type Options struct {
 	// Version is the running svcman version; a rejected commit is re-checked when it changes.
 	Version string
 	Logger  *slog.Logger
-	Now     func() time.Time
 }
 
 type planFunc func(old, newTree quadlet.Tree, ps reconcile.PlanState) (*reconcile.Plan, *reconcile.Manifest, error)
 
-type applyFunc func(ctx context.Context, sha string, p *reconcile.Plan, m *reconcile.Manifest,
+type applyFunc func(ctx context.Context, p *reconcile.Plan, m *reconcile.Manifest,
 	savePending func([]string) error) reconcile.Result
 
 // Worker serializes reconciles. Triggers that arrive while a reconcile runs coalesce into one.
@@ -94,9 +93,6 @@ func New(opts Options) (*Worker, error) {
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
-	if opts.Now == nil {
-		opts.Now = time.Now
 	}
 	if opts.RepoPath == "" {
 		opts.RepoPath = "."
@@ -168,7 +164,7 @@ func Poll(ctx context.Context, interval time.Duration, trigger func()) {
 // reconcile runs one sync, plan and apply cycle and persists the outcome.
 func (w *Worker) reconcile(ctx context.Context) {
 	st := w.st
-	st.LastAttemptTime = w.opts.Now()
+	st.LastAttemptTime = time.Now()
 	defer w.saveState()
 
 	w.setStatus("syncing")
@@ -191,7 +187,11 @@ func (w *Worker) reconcile(ctx context.Context) {
 		}
 	}
 
-	old := w.oldTree()
+	old, err := w.oldTree()
+	if err != nil {
+		w.fail(err, driftOnly)
+		return
+	}
 	files, err := w.opts.Syncer.Files(target, w.opts.RepoPath)
 	if err != nil {
 		var ce *gitsync.CommitError
@@ -214,7 +214,7 @@ func (w *Worker) reconcile(ctx context.Context) {
 		return
 	}
 
-	res := w.apply(ctx, target, p, m, w.savePending)
+	res := w.apply(ctx, p, m, w.savePending)
 	if res.ErrKind != reconcile.ErrNone {
 		w.fail(res.Err, driftOnly)
 		return
@@ -230,13 +230,18 @@ func (w *Worker) reconcile(ctx context.Context) {
 	for _, wr := range res.Warnings {
 		st.Warnings = append(st.Warnings, wr.String())
 	}
-	st.LastSuccessTime = w.opts.Now()
+	st.LastSuccessTime = time.Now()
 	st.LastError = ""
 	if target == head {
 		st.RejectedSHA, st.RejectedByVersion, st.RejectedReason = "", "", ""
 	}
 
-	w.log.Info("applied", "sha", target, "written", len(res.Written), "deleted", len(res.Deleted),
+	level := slog.LevelInfo
+	if len(res.Written)+len(res.Deleted)+len(res.Adopted)+len(res.Stopped)+len(res.Started)+
+		len(res.Restarted)+len(res.UnitErrors) == 0 {
+		level = slog.LevelDebug // nothing changed: don't log every poll
+	}
+	w.log.Log(ctx, level, "applied", "sha", target, "written", len(res.Written), "deleted", len(res.Deleted),
 		"adopted", len(res.Adopted), "stopped", res.Stopped, "started", res.Started,
 		"restarted", res.Restarted, "unit_errors", len(res.UnitErrors), "warnings", len(res.Warnings))
 	for u, e := range res.UnitErrors {
@@ -249,18 +254,25 @@ func (w *Worker) reconcile(ctx context.Context) {
 	w.setStatus(msg)
 }
 
-// oldTree returns the last applied tree, or nil when it's unknown.
-func (w *Worker) oldTree() quadlet.Tree {
+// oldTree returns the last applied tree, or nil when it's unknown: nothing was applied
+// yet, or its commit is gone or no longer valid (e.g. repo.path changed). Other read
+// errors fail the run rather than treat every managed unit as changed.
+func (w *Worker) oldTree() (quadlet.Tree, error) {
 	sha := w.st.LastAppliedSHA
 	if sha == "" {
-		return nil
+		return nil, nil
 	}
 	files, err := w.opts.Syncer.Files(sha, w.opts.RepoPath)
-	if err != nil {
+	var ce *gitsync.CommitError
+	switch {
+	case err == nil:
+		return quadlet.Tree(files), nil
+	case errors.Is(err, gitsync.ErrTreeUnavailable), errors.As(err, &ce):
 		w.log.Warn("last applied tree unavailable, treating it as unknown", "sha", sha, "err", err)
-		return nil
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("read last applied commit %s: %w", short(sha), err)
 	}
-	return quadlet.Tree(files)
 }
 
 // reject records head as rejected by this version. It's not retried until head or the
@@ -327,10 +339,10 @@ func (w *Worker) defaultPlan(old, newTree quadlet.Tree, ps reconcile.PlanState) 
 	return p, m, nil
 }
 
-func (w *Worker) defaultApply(ctx context.Context, sha string, p *reconcile.Plan, m *reconcile.Manifest,
+func (w *Worker) defaultApply(ctx context.Context, p *reconcile.Plan, m *reconcile.Manifest,
 	savePending func([]string) error) reconcile.Result {
 	a := &reconcile.Applier{TargetDir: w.opts.TargetDir, ManifestPath: w.manifestPath, Systemd: w.opts.Systemd}
-	return a.Apply(ctx, sha, p, m, savePending)
+	return a.Apply(ctx, p, m, savePending)
 }
 
 // short abbreviates a commit sha for display.

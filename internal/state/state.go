@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/dima/svcman/internal/fsutil"
 	"github.com/dima/svcman/internal/reconcile"
 )
 
@@ -69,14 +71,14 @@ func (s *State) Save(path string) error {
 	if err != nil {
 		return fmt.Errorf("encode state: %w", err)
 	}
-	return reconcile.WriteJSONFile(path, append(data, '\n'))
+	return fsutil.WriteFile(path, append(data, '\n'), 0o600, "")
 }
 
 // PlanState returns the part of the state that reconcile.MakePlan takes into account.
 func (s *State) PlanState() reconcile.PlanState {
 	return reconcile.PlanState{
 		PendingRestarts: append([]string(nil), s.PendingRestarts...),
-		FailedUnits:     sortedKeys(s.UnitErrors),
+		FailedUnits:     slices.Sorted(maps.Keys(s.UnitErrors)),
 	}
 }
 
@@ -108,7 +110,7 @@ func Format(w io.Writer, s *State, now time.Time) error {
 	}
 	if len(s.UnitErrors) > 0 {
 		fmt.Fprintf(&b, "unit errors (%d):\n", len(s.UnitErrors))
-		for _, u := range sortedKeys(s.UnitErrors) {
+		for _, u := range slices.Sorted(maps.Keys(s.UnitErrors)) {
 			fmt.Fprintf(&b, "  %s: %s\n", u, s.UnitErrors[u])
 		}
 	}
@@ -138,13 +140,4 @@ func fmtTime(t, now time.Time) string {
 		ago = 0
 	}
 	return fmt.Sprintf("%s (%s ago)", t.Format(time.RFC3339), ago)
-}
-
-func sortedKeys(m map[string]string) []string {
-	res := make([]string, 0, len(m))
-	for k := range m {
-		res = append(res, k)
-	}
-	sort.Strings(res)
-	return res
 }

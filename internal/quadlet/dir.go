@@ -58,6 +58,6 @@ func ReadDir(dir string) (Tree, []Issue, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	sortIssues(issues)
+	SortIssues(issues)
 	return tree, issues, nil
 }

@@ -3,8 +3,8 @@
 # (Forgejo) and make the "validate" check required on the protected main branch.
 #
 # It runs the same validation the daemon applies before deploying a commit, so a
-# PR that svcman would reject fails here first. Pin the svcman version to the one
-# running on your hosts.
+# PR that svcman would reject fails here first. Replace vX.Y.Z below with the
+# svcman version running on your hosts; the placeholder doesn't install.
 name: validate
 
 on:
@@ -23,7 +23,7 @@ jobs:
           go-version: stable
 
       - name: install svcman
-        run: go install github.com/dima/svcman/cmd/svcman@latest
+        run: go install github.com/dima/svcman/cmd/svcman@vX.Y.Z
 
       - name: validate quadlets
         run: svcman validate system/

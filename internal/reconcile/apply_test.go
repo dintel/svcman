@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/dima/svcman/internal/quadlet"
@@ -76,7 +77,7 @@ func (h *testHost) reconcile(newTree quadlet.Tree, fault func(faultPoint, int) e
 		return nil, Result{Err: err, ErrKind: KindOf(err)}
 	}
 	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr, fault: fault}
-	res := a.Apply(context.Background(), "sha", p, m, func(r []string) error {
+	res := a.Apply(context.Background(), p, m, func(r []string) error {
 		*h.events = append(*h.events, "pending")
 		h.pending = slices.Clone(r)
 		return nil
@@ -117,7 +118,7 @@ func (h *testHost) assertConverged(want quadlet.Tree) {
 		h.t.Fatal(err)
 	}
 	if len(got) != len(want) {
-		h.t.Fatalf("disk has %v, want %v", sortedPaths(got), sortedPaths(want))
+		h.t.Fatalf("disk has %v, want %v", sortedKeys(got), sortedKeys(want))
 	}
 	for p, data := range want {
 		if string(got[p]) != string(data) {
@@ -130,7 +131,7 @@ func (h *testHost) assertConverged(want quadlet.Tree) {
 	}
 	wm := manifestOf(want)
 	if len(m.Files) != len(wm.Files) {
-		h.t.Fatalf("manifest has %v, want %v", sortedPaths(m.Files), sortedPaths(wm.Files))
+		h.t.Fatalf("manifest has %v, want %v", sortedKeys(m.Files), sortedKeys(wm.Files))
 	}
 	for p, e := range wm.Files {
 		if g := m.Files[p]; g.SHA256 != e.SHA256 || !slices.Equal(g.Units, e.Units) {
@@ -174,7 +175,7 @@ func TestApplyCallOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := a.Apply(context.Background(), "abc", p, m, func(r []string) error {
+	res := a.Apply(context.Background(), p, m, func(r []string) error {
 		*h.events = append(*h.events, "pending")
 		diskAtPending = readFile(t, filepath.Join(h.target, "web/a.container"))
 		if !slices.Equal(r, []string{"a.service"}) {
@@ -195,7 +196,7 @@ func TestApplyCallOrder(t *testing.T) {
 	if !slices.Equal(calls[0].Units, []string{"b.service"}) || !slices.Equal(calls[2].Restart, []string{"a.service"}) {
 		t.Fatalf("calls = %+v", calls)
 	}
-	if res.SHA != "abc" || !slices.Equal(res.Written, []string{"web/a.container"}) ||
+	if !slices.Equal(res.Written, []string{"web/a.container"}) ||
 		!slices.Equal(res.Deleted, []string{"db/b.container"}) || !slices.Equal(res.Stopped, []string{"b.service"}) ||
 		!slices.Equal(res.Restarted, []string{"a.service"}) {
 		t.Fatalf("result = %+v", res)
@@ -299,6 +300,11 @@ func TestApplyFaultsConverge(t *testing.T) {
 			restarts: []string{"a.service"}, starts: []string{"d.service"},
 		},
 		{
+			name:     "multi delete",
+			next:     tree("a.container", ctrA2),
+			restarts: []string{"a.service"},
+		},
+		{
 			name:     "drift only",
 			prepare:  func(h *testHost) { h.writeDisk("b.container", "[Container]\nImage=evil\n") },
 			next:     base,
@@ -311,7 +317,9 @@ func TestApplyFaultsConverge(t *testing.T) {
 		n    int
 	}{
 		{"after write 1", faultAfterWrite, 1},
-		{"after delete", faultAfterDelete, 1},
+		{"after write 2", faultAfterWrite, 2},
+		{"after delete 1", faultAfterDelete, 1},
+		{"after delete 2", faultAfterDelete, 2},
 		{"before reload", faultBeforeReload, 0},
 		{"before restarts", faultBeforeRestarts, 0},
 	}
@@ -445,15 +453,92 @@ func TestApplyPerUnitFailure(t *testing.T) {
 	}
 }
 
-func TestApplyStopFailureContinues(t *testing.T) {
+func TestApplyStopFailureBlocks(t *testing.T) {
 	h := newTestHost(t)
-	h.mustApply(tree("a.container", ctrA, "b.container", ctrB))
+	base := tree("a.container", ctrA, "b.container", ctrB)
+	h.mustApply(base)
 	h.fake.UnitErrors["b.service"] = errors.New("stop failed")
-	res := h.mustApply(tree("a.container", ctrA))
-	if res.UnitErrors["b.service"] != "stop failed" || len(res.Stopped) != 0 {
-		t.Fatalf("result = %+v", res)
+	h.fake.Reset()
+
+	// a unit that won't stop keeps its file: deleting it would orphan the running service
+	next := tree("a.container", ctrA2)
+	_, res := h.reconcile(next, nil)
+	if res.ErrKind != ErrHost || !strings.Contains(res.Err.Error(), "stop b.service: stop failed") {
+		t.Fatalf("errKind = %s (%v), want a host error naming b.service", res.ErrKind, res.Err)
 	}
-	h.assertConverged(tree("a.container", ctrA))
+	if ops := opsOf(h.fake.Calls()); !slices.Equal(ops, []string{systemd.OpStop}) {
+		t.Fatalf("ops = %v, want stop only", ops)
+	}
+	h.assertConverged(base)
+
+	// the next run re-issues the stop and converges
+	delete(h.fake.UnitErrors, "b.service")
+	h.fake.Reset()
+	_, res = h.reconcile(next, nil)
+	if res.ErrKind != ErrNone {
+		t.Fatalf("rerun: %v", res.Err)
+	}
+	calls := h.fake.Calls()
+	if calls[0].Op != systemd.OpStop || !slices.Equal(calls[0].Units, []string{"b.service"}) {
+		t.Fatalf("stop not re-issued: %+v", calls)
+	}
+	if !slices.Equal(res.Restarted, []string{"a.service"}) {
+		t.Fatalf("restarted = %v", res.Restarted)
+	}
+	h.assertConverged(next)
+}
+
+func TestApplyNothingToDo(t *testing.T) {
+	h := newTestHost(t)
+	base := tree("a.container", ctrA)
+	h.mustApply(base)
+	before, err := os.Stat(h.manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*h.events = nil
+	h.fake.Reset()
+
+	_, res := h.reconcile(base, nil)
+	if res.ErrKind != ErrNone {
+		t.Fatalf("apply: %v", res.Err)
+	}
+	if len(*h.events) != 0 {
+		t.Fatalf("events = %v, want none (no pending save, no systemd call)", *h.events)
+	}
+	after, err := os.Stat(h.manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Error("manifest rewritten for an empty plan")
+	}
+
+	// a stale manifest entry is still corrected without any other action
+	m, _ := LoadManifest(h.manifest)
+	m.Files["a.container"] = FileEntry{SHA256: Hash([]byte(ctrA)), Units: []string{"old.service"}}
+	p := &Plan{Files: base, Manifest: manifestOf(base)}
+	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr}
+	if res := a.Apply(context.Background(), p, m, func([]string) error { return nil }); res.ErrKind != ErrNone {
+		t.Fatalf("apply: %v", res.Err)
+	}
+	h.assertConverged(base)
+}
+
+func TestApplyRejectsEscapingPaths(t *testing.T) {
+	h := newTestHost(t)
+	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr}
+	for _, rel := range []string{"../evil.container", "a/../../evil.container", "/etc/evil.container"} {
+		if err := a.writeFile(rel, []byte(ctrA)); err == nil || !strings.Contains(err.Error(), "escapes") {
+			t.Errorf("writeFile(%q) = %v, want an escape error", rel, err)
+		}
+		if err := a.deleteFile(rel); err == nil || !strings.Contains(err.Error(), "escapes") {
+			t.Errorf("deleteFile(%q) = %v, want an escape error", rel, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(h.target), "evil.container")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("file written outside the target dir: %v", err)
+	}
 }
 
 func TestApplySavePendingFailure(t *testing.T) {
@@ -461,7 +546,7 @@ func TestApplySavePendingFailure(t *testing.T) {
 	p := &Plan{Files: tree("a.container", ctrA), Manifest: manifestOf(tree("a.container", ctrA)),
 		Writes: []string{"a.container"}, Starts: []string{"a.service"}, Reload: true}
 	a := &Applier{TargetDir: h.target, ManifestPath: h.manifest, Systemd: h.mgr}
-	res := a.Apply(context.Background(), "sha", p, NewManifest(), func([]string) error { return errors.New("disk full") })
+	res := a.Apply(context.Background(), p, NewManifest(), func([]string) error { return errors.New("disk full") })
 	if res.ErrKind != ErrHost {
 		t.Fatalf("errKind = %s", res.ErrKind)
 	}

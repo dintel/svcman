@@ -1,9 +1,11 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -40,6 +42,10 @@ type stubSyncer struct {
 }
 
 func (s *stubSyncer) Sync(ctx context.Context) (string, error) {
+	// count on entry so a run blocked below is counted too
+	s.mu.Lock()
+	s.syncs++
+	s.mu.Unlock()
 	if s.block != nil {
 		select {
 		case <-s.block:
@@ -49,7 +55,6 @@ func (s *stubSyncer) Sync(ctx context.Context) (string, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.syncs++
 	return s.head, s.syncErr
 }
 
@@ -146,19 +151,32 @@ func newHarness(t *testing.T, st *state.State, version string) *harness {
 		}
 		return &reconcile.Plan{Files: newTree, Restarts: []string{"r.service"}}, reconcile.NewManifest(), nil
 	}
-	w.apply = func(_ context.Context, sha string, p *reconcile.Plan, _ *reconcile.Manifest,
+	w.apply = func(_ context.Context, p *reconcile.Plan, _ *reconcile.Manifest,
 		savePending func([]string) error) reconcile.Result {
+		sha := h.shaOf(p.Files)
 		h.applied = append(h.applied, sha)
 		if err := savePending(p.Restarts); err != nil {
-			t.Fatal(err)
+			return reconcile.Result{ErrKind: reconcile.ErrHost, Err: err}
 		}
 		if h.applyRes != nil {
 			return h.applyRes(sha, p)
 		}
-		return reconcile.Result{SHA: sha, ErrKind: reconcile.ErrNone}
+		return reconcile.Result{ErrKind: reconcile.ErrNone}
 	}
 	h.w = w
 	return h
+}
+
+// shaOf returns the commit whose tree is t; every test commit has a distinct tree.
+func (h *harness) shaOf(t quadlet.Tree) string {
+	h.sync.mu.Lock()
+	defer h.sync.mu.Unlock()
+	for sha, files := range h.sync.trees {
+		if reflect.DeepEqual(quadlet.Tree(files), t) {
+			return sha
+		}
+	}
+	return ""
 }
 
 // run performs one reconcile and returns the state as persisted on disk.
@@ -284,7 +302,7 @@ func TestFailedUnitsRetried(t *testing.T) {
 	h.sync.head = shaA
 	fail := true
 	h.applyRes = func(sha string, _ *reconcile.Plan) reconcile.Result {
-		r := reconcile.Result{SHA: sha, ErrKind: reconcile.ErrNone}
+		r := reconcile.Result{ErrKind: reconcile.ErrNone}
 		if fail {
 			r.UnitErrors = map[string]string{"a.service": "start failed"}
 		}
@@ -337,7 +355,7 @@ func TestHostErrorRetriedEveryRun(t *testing.T) {
 	// a host error from apply keeps the pending restarts saved before touching files
 	h.planErr = nil
 	h.applyRes = func(sha string, _ *reconcile.Plan) reconcile.Result {
-		return reconcile.Result{SHA: sha, ErrKind: reconcile.ErrHost, Err: hostErr}
+		return reconcile.Result{ErrKind: reconcile.ErrHost, Err: hostErr}
 	}
 	st := h.run()
 	if st.LastAppliedSHA != shaA || !reflect.DeepEqual(st.PendingRestarts, []string{"r.service"}) {
@@ -395,6 +413,30 @@ func TestTargetTreeErrors(t *testing.T) {
 			t.Errorf("plans = %+v, state = %+v", h.plans, st)
 		}
 	})
+	t.Run("drift-only with an applied commit that is now invalid is an error", func(t *testing.T) {
+		h := newHarness(t, &state.State{LastAppliedSHA: shaA, RejectedSHA: shaB, RejectedByVersion: "v1",
+			RejectedReason: "bad"}, "v1")
+		h.sync.head = shaB
+		h.sync.fileErr[shaA] = &gitsync.CommitError{Problems: []gitsync.Problem{{Path: "system", Msg: "path not found in commit"}}}
+		st := h.run()
+		if st.RejectedSHA != shaB || st.RejectedReason != "bad" || st.LastAppliedSHA != shaA ||
+			!strings.Contains(st.LastError, "path not found") {
+			t.Errorf("state = %+v", st)
+		}
+		if len(h.plans) != 0 {
+			t.Errorf("planned %d times", len(h.plans))
+		}
+	})
+	t.Run("old tree read failure fails the run", func(t *testing.T) {
+		h := newHarness(t, &state.State{LastAppliedSHA: shaA}, "v1")
+		h.sync.trees[shaB] = treeOf("b.container")
+		h.sync.head = shaB
+		h.sync.fileErr[shaA] = errors.New("read objects: input/output error")
+		st := h.run()
+		if len(h.plans) != 0 || st.LastAppliedSHA != shaA || !strings.Contains(st.LastError, "input/output error") {
+			t.Errorf("plans = %d, state = %+v", len(h.plans), st)
+		}
+	})
 	t.Run("drift-only with invalid applied tree is an error", func(t *testing.T) {
 		h := newHarness(t, &state.State{LastAppliedSHA: shaA, RejectedSHA: shaB, RejectedByVersion: "v1",
 			RejectedReason: "bad"}, "v1")
@@ -411,12 +453,41 @@ func TestTargetTreeErrors(t *testing.T) {
 	})
 }
 
+func TestStateSaveErrors(t *testing.T) {
+	h := newHarness(t, &state.State{LastAppliedSHA: shaA}, "v1")
+	var logs bytes.Buffer
+	h.w.log = slog.New(slog.NewTextHandler(&logs, nil))
+	h.sync.trees[shaA] = treeOf("a.container")
+	h.sync.trees[shaB] = treeOf("b.container")
+	h.sync.head = shaB
+
+	// state.json replaced by a non-empty directory: every save fails
+	p := state.Path(h.stateDir)
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(p, "x"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	h.w.reconcile(context.Background())
+
+	if h.w.st.LastAppliedSHA != shaA || !strings.Contains(h.w.st.LastError, "rename") {
+		t.Errorf("state = %+v", h.w.st)
+	}
+	if !strings.Contains(logs.String(), "save state") {
+		t.Errorf("save failure not logged:\n%s", logs.String())
+	}
+	if got := h.notes.last(); !strings.HasPrefix(got, "STATUS=error: ") {
+		t.Errorf("status = %q", got)
+	}
+}
+
 func TestStatusMessages(t *testing.T) {
 	h := newHarness(t, nil, "v1")
 	h.sync.trees[shaA] = treeOf("a.container")
 	h.sync.head = shaA
 	h.applyRes = func(sha string, _ *reconcile.Plan) reconcile.Result {
-		return reconcile.Result{SHA: sha, ErrKind: reconcile.ErrNone,
+		return reconcile.Result{ErrKind: reconcile.ErrNone,
 			UnitErrors: map[string]string{"a.service": "x", "b.service": "y"},
 			Warnings:   []quadlet.Issue{{File: "x.conf", Msg: "w"}}}
 	}
@@ -487,6 +558,10 @@ func TestRunCoalescesTriggersDuringReconcile(t *testing.T) {
 	h.sync.block <- struct{}{} // first run
 	h.sync.block <- struct{}{} // the coalesced second run
 	waitFor(t, func() bool { return h.sync.syncCount() == 2 && strings.HasPrefix(h.notes.last(), "STATUS=applied") })
+	// all ten triggers were merged into the second run: none is left for a third
+	if n := len(h.w.trigger); n != 0 {
+		t.Errorf("pending triggers after the coalesced run = %d", n)
+	}
 
 	cancel()
 	select {

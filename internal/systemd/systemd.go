@@ -35,9 +35,11 @@ type DBus struct {
 	conn *sddbus.Conn
 }
 
-// NewDBus connects to the system bus.
-func NewDBus(ctx context.Context) (*DBus, error) {
-	conn, err := sddbus.NewSystemConnectionContext(ctx)
+// NewDBus connects to the system bus. The connection isn't bound to a context: godbus
+// closes a context-bound connection as soon as the context is done, which on SIGTERM
+// would cut it before the webhook server and the worker are stopped. Close closes it.
+func NewDBus() (*DBus, error) {
+	conn, err := sddbus.NewSystemConnectionContext(context.Background())
 	if err != nil {
 		return nil, fmt.Errorf("connect to systemd: %w", err)
 	}

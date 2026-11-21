@@ -4,7 +4,9 @@ package quadlet
 
 import (
 	"fmt"
+	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -27,26 +29,6 @@ const (
 	KindTypeDropIn               // container.d/*.conf
 	KindMarker                   // .svcman-allow-empty at the root
 )
-
-func (k Kind) String() string {
-	switch k {
-	case KindQuadlet:
-		return "quadlet"
-	case KindUnitDropIn:
-		return "unit drop-in"
-	case KindPrefixDropIn:
-		return "prefix drop-in"
-	case KindTypeDropIn:
-		return "type drop-in"
-	case KindMarker:
-		return "marker"
-	default:
-		return "support"
-	}
-}
-
-// Types lists the supported quadlet file types (extensions without the dot).
-var Types = []string{"container", "volume", "network", "pod", "kube", "build", "image", "artifact"}
 
 // unit name suffix and type section name per type
 var typeInfo = map[string]struct{ suffix, section string }{
@@ -173,12 +155,6 @@ func unitName(f File, u *Unit) string {
 	return DefaultUnitName(f.Type, f.Name)
 }
 
-// UnitNames returns the generated service name of every quadlet file in the tree, keyed by
-// path. Files that fail to parse get their default name.
-func UnitNames(tree Tree) map[string]string {
-	return Validate(tree).Units
-}
-
 // Report is the result of validating a tree.
 type Report struct {
 	Files    map[string]File   // classification of every path
@@ -189,27 +165,14 @@ type Report struct {
 
 // UnitList returns the sorted, de-duplicated set of unit names.
 func (r *Report) UnitList() []string {
-	seen := map[string]bool{}
-	var res []string
-	for _, u := range r.Units {
-		if !seen[u] {
-			seen[u] = true
-			res = append(res, u)
-		}
-	}
-	sort.Strings(res)
-	return res
+	return slices.Compact(slices.Sorted(maps.Values(r.Units)))
 }
 
 // Validate classifies and parses the tree, resolves unit names and checks the supported
 // quadlet subset. Every violation is reported; nothing stops at the first error.
 func Validate(tree Tree) *Report {
 	r := &Report{Files: map[string]File{}, Units: map[string]string{}}
-	paths := make([]string, 0, len(tree))
-	for p := range tree {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
+	paths := slices.Sorted(maps.Keys(tree))
 
 	errf := func(file string, line int, format string, args ...any) {
 		r.Errors = append(r.Errors, Issue{File: file, Line: line, Msg: fmt.Sprintf(format, args...)})
@@ -309,12 +272,13 @@ func Validate(tree Tree) *Report {
 		}
 	}
 
-	sortIssues(r.Errors)
-	sortIssues(r.Warnings)
+	SortIssues(r.Errors)
+	SortIssues(r.Warnings)
 	return r
 }
 
-func sortIssues(is []Issue) {
+// SortIssues sorts issues by file, then line, keeping the order of equal ones.
+func SortIssues(is []Issue) {
 	sort.SliceStable(is, func(a, b int) bool {
 		if is[a].File != is[b].File {
 			return is[a].File < is[b].File

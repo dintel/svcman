@@ -122,7 +122,7 @@ func TestCollectHostView(t *testing.T) {
 			t.Errorf("hash[%s] = %q, want %q", p, hv.Hashes[p], h)
 		}
 	}
-	eq(t, "unowned", sortedPaths(hv.Unowned), []string{"container.d/10.conf", "x.container"})
+	eq(t, "unowned", sortedKeys(hv.Unowned), []string{"container.d/10.conf", "x.container"})
 
 	missing, err := CollectHostView(filepath.Join(dir, "nope"), m, newTree)
 	if err != nil {

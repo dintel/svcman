@@ -34,13 +34,15 @@ const (
 // Server verifies webhook signatures and calls trigger for each valid request.
 type Server struct {
 	addr    string
+	ln      net.Listener
 	secret  []byte
 	trigger func()
 	log     *slog.Logger
 }
 
-// New returns a server listening on addr once Run is called. The secret must not be empty.
-func New(addr string, secret []byte, trigger func(), log *slog.Logger) (*Server, error) {
+// New returns a server that listens on addr once Run is called, or serves ln instead when
+// ln isn't nil. The secret must not be empty.
+func New(addr string, ln net.Listener, secret []byte, trigger func(), log *slog.Logger) (*Server, error) {
 	if len(secret) == 0 {
 		return nil, errors.New("server: webhook secret is empty")
 	}
@@ -50,11 +52,15 @@ func New(addr string, secret []byte, trigger func(), log *slog.Logger) (*Server,
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Server{addr: addr, secret: secret, trigger: trigger, log: log}, nil
+	return &Server{addr: addr, ln: ln, secret: secret, trigger: trigger, log: log}, nil
 }
 
-// Run listens on the configured address and serves until ctx is cancelled.
+// Run listens on the configured address (or uses the listener given to New) and serves
+// until ctx is cancelled.
 func (s *Server) Run(ctx context.Context) error {
+	if s.ln != nil {
+		return s.Serve(ctx, s.ln)
+	}
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", s.addr)
 	if err != nil {

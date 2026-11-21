@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/dima/svcman/internal/fsutil"
 	"github.com/dima/svcman/internal/quadlet"
 	"github.com/dima/svcman/internal/systemd"
 )
@@ -42,14 +43,13 @@ func KindOf(err error) ErrKind {
 
 // Result describes what an Apply did.
 type Result struct {
-	SHA        string
 	Written    []string
 	Deleted    []string
 	Adopted    []string
 	Stopped    []string
 	Started    []string
 	Restarted  []string
-	UnitErrors map[string]string // unit -> error, from stops, starts and restarts
+	UnitErrors map[string]string // unit -> error, from starts and restarts
 	Warnings   []quadlet.Issue
 	Err        error
 	ErrKind    ErrKind
@@ -65,6 +65,12 @@ const (
 	faultBeforeRestarts
 )
 
+// faultError is returned by an injected fault.
+type faultError struct{ err error }
+
+func (e *faultError) Error() string { return "injected fault: " + e.err.Error() }
+func (e *faultError) Unwrap() error { return e.err }
+
 // Applier applies plans to a target directory and systemd.
 type Applier struct {
 	TargetDir    string
@@ -76,17 +82,25 @@ type Applier struct {
 	fault func(p faultPoint, n int) error
 }
 
-// Apply carries out plan p for commit sha. m is the manifest the plan was computed from.
+// Apply carries out plan p. m is the manifest the plan was computed from.
 //
 // savePending persists the restart set before any file is touched, so restarts survive a
 // crash. The order is: stop, save pending restarts, delete and write files (saving the
 // manifest after each one), reload, start and restart. The reload happens even when the
 // file step failed partway; starts and restarts then don't run.
-func (a *Applier) Apply(ctx context.Context, sha string, p *Plan, m *Manifest,
+//
+// A unit that fails to stop is a host error and nothing else is done: deleting its file
+// would leave it running without a unit, and the next run retries the stop.
+//
+// A plan with nothing to do and an unchanged manifest returns without touching the disk.
+func (a *Applier) Apply(ctx context.Context, p *Plan, m *Manifest,
 	savePending func(restarts []string) error) Result {
-	res := Result{SHA: sha, UnitErrors: map[string]string{}, Warnings: p.Warnings, ErrKind: ErrNone}
+	res := Result{UnitErrors: map[string]string{}, Warnings: p.Warnings, ErrKind: ErrNone}
 	fail := func(kind ErrKind, err error) Result {
 		res.Err, res.ErrKind = err, kind
+		return res
+	}
+	if p.Empty() && p.Manifest.Equal(m) {
 		return res
 	}
 
@@ -97,6 +111,13 @@ func (a *Applier) Apply(ctx context.Context, sha string, p *Plan, m *Manifest,
 		if err != nil {
 			return fail(ErrTransient, fmt.Errorf("stop units: %w", err))
 		}
+		if len(failed) > 0 {
+			issues := make([]quadlet.Issue, 0, len(failed))
+			for _, u := range sortedKeys(failed) {
+				issues = append(issues, quadlet.Issue{File: ".", Msg: "stop " + u + ": " + failed[u].Error()})
+			}
+			return fail(ErrHost, &HostError{Issues: issues})
+		}
 	}
 
 	// 2. pending restarts
@@ -106,8 +127,9 @@ func (a *Applier) Apply(ctx context.Context, sha string, p *Plan, m *Manifest,
 
 	// 3. files
 	fileErr := a.applyFiles(p, m, &res)
-	if res.Err != nil { // injected fault
-		return res
+	var fe *faultError
+	if errors.As(fileErr, &fe) {
+		return fail(ErrTransient, fileErr)
 	}
 
 	// 4. reload
@@ -143,8 +165,8 @@ func (a *Applier) Apply(ctx context.Context, sha string, p *Plan, m *Manifest,
 	return res
 }
 
-// applyFiles deletes and writes files, saving the manifest after each one. A returned
-// error is a file failure; an injected fault is stored in res instead.
+// applyFiles deletes and writes files, saving the manifest after each one. The error is a
+// file failure or, from a test, a *faultError.
 func (a *Applier) applyFiles(p *Plan, m *Manifest, res *Result) error {
 	cur := m.Clone()
 	for _, rel := range p.Adopt {
@@ -167,8 +189,7 @@ func (a *Applier) applyFiles(p *Plan, m *Manifest, res *Result) error {
 		}
 		res.Deleted = append(res.Deleted, rel)
 		if err := a.inject(faultAfterDelete, len(res.Deleted)); err != nil {
-			res.Err, res.ErrKind = err, ErrTransient
-			return nil
+			return err
 		}
 	}
 
@@ -182,12 +203,15 @@ func (a *Applier) applyFiles(p *Plan, m *Manifest, res *Result) error {
 		}
 		res.Written = append(res.Written, rel)
 		if err := a.inject(faultAfterWrite, len(res.Written)); err != nil {
-			res.Err, res.ErrKind = err, ErrTransient
-			return nil
+			return err
 		}
 	}
 
-	// unit names of unchanged files can change too (e.g. a drop-in's ServiceName=)
+	// the manifest saved so far can still differ from the plan's, e.g. when it was written
+	// by a version that recorded unit names differently
+	if cur.Equal(p.Manifest) {
+		return nil
+	}
 	return p.Manifest.Save(a.ManifestPath)
 }
 
@@ -195,7 +219,10 @@ func (a *Applier) inject(fp faultPoint, n int) error {
 	if a.fault == nil {
 		return nil
 	}
-	return a.fault(fp, n)
+	if err := a.fault(fp, n); err != nil {
+		return &faultError{err}
+	}
+	return nil
 }
 
 // recordUnits stores per-unit failures in r.UnitErrors and returns the units that succeeded.
@@ -211,50 +238,36 @@ func (r *Result) recordUnits(units []string, failed map[string]error) []string {
 	return ok
 }
 
+// path returns the absolute path of rel inside the target dir. rel comes from a commit
+// tree or the manifest, so it's checked to stay inside the target dir.
+func (a *Applier) path(rel string) (string, error) {
+	local := filepath.FromSlash(rel)
+	if !filepath.IsLocal(local) {
+		return "", fmt.Errorf("path %q escapes the target dir", rel)
+	}
+	return filepath.Join(a.TargetDir, local), nil
+}
+
 // writeFile atomically replaces rel in the target dir with data (mode 0644).
 func (a *Applier) writeFile(rel string, data []byte) error {
-	dst := filepath.Join(a.TargetDir, filepath.FromSlash(rel))
+	dst, err := a.path(rel)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // quadlet dirs are world-readable
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
-	tmp := tempName(dst)
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644) //nolint:gosec // path inside target_dir
-	if err != nil {
-		return fmt.Errorf("create %s: %w", tmp, err)
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if err := f.Chmod(0o644); err != nil { //nolint:gosec // quadlet files are world-readable
-		_ = f.Close()
-		return fmt.Errorf("chmod %s: %w", tmp, err)
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write %s: %w", tmp, err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sync %s: %w", tmp, err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		return fmt.Errorf("rename to %s: %w", dst, err)
-	}
-	ok = true
-	return syncDir(dir)
+	return fsutil.WriteFile(dst, data, 0o644, tempName(dst))
 }
 
 // deleteFile removes rel from the target dir, then any parent directories left empty.
 // A file already missing is not an error.
 func (a *Applier) deleteFile(rel string) error {
-	dst := filepath.Join(a.TargetDir, filepath.FromSlash(rel))
+	dst, err := a.path(rel)
+	if err != nil {
+		return err
+	}
 	if err := os.Remove(dst); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", dst, err)
 	}
@@ -275,7 +288,7 @@ func (a *Applier) deleteFile(rel string) error {
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 		return nil // target_dir itself is gone; nothing to sync
 	}
-	return syncDir(dir)
+	return fsutil.SyncDir(dir)
 }
 
 // tempName is the temp file used while writing dst: hidden, in the same directory, and

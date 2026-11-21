@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -27,7 +26,7 @@ type Deps struct {
 	Version  string
 	Logger   *slog.Logger
 	// WebhookListener, when set, is used instead of listening on webhook.listen. The
-	// webhook server still runs only when webhook.listen is set.
+	// webhook server still runs only when webhook.listen is set. Run closes it.
 	WebhookListener net.Listener
 }
 
@@ -40,10 +39,10 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		return errors.New("daemon: syncer factory and systemd manager are required")
 	}
 	defer deps.Systemd.Close()
-	if deps.Logger == nil {
-		deps.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	if deps.WebhookListener != nil {
+		// unused without webhook.listen or on a setup error; the server closes it otherwise
+		defer func() { _ = deps.WebhookListener.Close() }()
 	}
-	log := deps.Logger
 
 	if err := os.MkdirAll(cfg.TargetDir, 0o755); err != nil { //nolint:gosec // quadlet dirs are world-readable
 		return fmt.Errorf("create target dir: %w", err)
@@ -63,14 +62,13 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		if err != nil {
 			return fmt.Errorf("read webhook secret: %w", err)
 		}
-		srv, err = server.New(cfg.Webhook.Listen, []byte(strings.TrimSpace(string(secret))), w.Trigger, log)
+		srv, err = server.New(cfg.Webhook.Listen, deps.WebhookListener, []byte(strings.TrimSpace(string(secret))),
+			w.Trigger, w.log)
 		if err != nil {
 			return err
 		}
-	} else if deps.WebhookListener != nil {
-		_ = deps.WebhookListener.Close()
 	}
-	return serve(ctx, cfg, w, srv, deps.WebhookListener, log)
+	return serve(ctx, cfg, w, srv)
 }
 
 func newWorker(cfg *config.Config, deps Deps) (*Worker, error) {
@@ -92,8 +90,7 @@ func newWorker(cfg *config.Config, deps Deps) (*Worker, error) {
 
 // serve runs the worker, poller and optional webhook server, and shuts them down in order.
 // A webhook server failure (e.g. the address is in use) stops everything and is returned.
-func serve(ctx context.Context, cfg *config.Config, w *Worker, srv *server.Server, ln net.Listener,
-	log *slog.Logger) error {
+func serve(ctx context.Context, cfg *config.Config, w *Worker, srv *server.Server) error {
 	workerCtx, stopWorker := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopWorker()
 	var wg sync.WaitGroup
@@ -105,13 +102,7 @@ func serve(ctx context.Context, cfg *config.Config, w *Worker, srv *server.Serve
 		srvCtx, stopSrv := context.WithCancel(ctx)
 		defer stopSrv()
 		errCh := make(chan error, 1)
-		go func() {
-			if ln != nil {
-				errCh <- srv.Serve(srvCtx, ln)
-				return
-			}
-			errCh <- srv.Run(srvCtx)
-		}()
+		go func() { errCh <- srv.Run(srvCtx) }()
 		select {
 		case srvErr = <-errCh:
 			// the server failed on its own; shut the rest down
@@ -123,7 +114,7 @@ func serve(ctx context.Context, cfg *config.Config, w *Worker, srv *server.Serve
 		<-ctx.Done()
 	}
 
-	log.Info("shutting down")
+	w.log.Info("shutting down")
 	stopWorker()
 	wg.Wait()
 	return srvErr

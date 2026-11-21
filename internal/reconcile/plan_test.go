@@ -26,7 +26,7 @@ func tree(kv ...string) quadlet.Tree {
 // manifestOf builds the manifest svcman would have after applying t.
 func manifestOf(t quadlet.Tree) *Manifest {
 	m := NewManifest()
-	units := quadlet.UnitNames(t)
+	units := quadlet.Validate(t).Units
 	for p, data := range t {
 		e := FileEntry{SHA256: Hash(data)}
 		if u, ok := units[p]; ok {
@@ -189,8 +189,17 @@ func TestMakePlan(t *testing.T) {
 			manifest: manifestOf(tree("a.container", ctrA, "b.container", ctrB)),
 			disk:     tree("a.container", ctrA, "b.container", ctrB),
 			state:    PlanState{FailedUnits: []string{"a.service", "b.service", "gone.service"}},
-			want: want{writes: []string{"a.container"}, starts: []string{"a.service", "b.service"},
-				reload: true},
+			// a.service changed too: it may be running, so it's restarted rather than started
+			want: want{writes: []string{"a.container"}, starts: []string{"b.service"},
+				restarts: []string{"a.service"}, reload: true},
+		},
+		{
+			name: "unit new since old but already deployed is restarted", old: tree("a.container", ctrA),
+			new: tree("a.container", ctrA, "b.container", "[Container]\nImage=b:2\n"),
+			// an interrupted apply of an intermediate commit wrote and possibly started b
+			manifest: manifestOf(tree("a.container", ctrA, "b.container", ctrB)),
+			disk:     tree("a.container", ctrA, "b.container", ctrB),
+			want:     want{writes: []string{"b.container"}, restarts: []string{"b.service"}, reload: true},
 		},
 		{
 			name: "pending restarts are carried", old: tree("a.container", ctrA, "b.container", ctrB),

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -144,6 +145,92 @@ func TestRunWithWebhook(t *testing.T) {
 	}
 }
 
+// eventLog records shutdown steps from several goroutines.
+type eventLog struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (l *eventLog) add(e string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, e)
+}
+
+func (l *eventLog) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.events)
+}
+
+// shutdownSyncer blocks every Sync until the worker is cancelled and then records whether
+// the webhook still accepts connections.
+type shutdownSyncer struct {
+	Syncer
+	addr    string
+	log     *eventLog
+	started chan struct{}
+	once    sync.Once
+}
+
+func (s *shutdownSyncer) Sync(ctx context.Context) (string, error) {
+	s.once.Do(func() { close(s.started) })
+	<-ctx.Done()
+	if c, err := net.DialTimeout("tcp", s.addr, time.Second); err == nil {
+		_ = c.Close()
+		s.log.add("worker cancelled while webhook up")
+	} else {
+		s.log.add("worker cancelled")
+	}
+	return "", ctx.Err()
+}
+
+// closeRecorder records when the manager is closed.
+type closeRecorder struct {
+	*systemd.Fake
+	log *eventLog
+}
+
+func (c *closeRecorder) Close() {
+	c.log.add("dbus closed")
+	c.Fake.Close()
+}
+
+func TestRunShutdownOrder(t *testing.T) {
+	e := newRunEnv(t)
+	secretFile := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secretFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.cfg.Webhook = config.Webhook{Listen: "127.0.0.1:0", SecretFile: secretFile}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := &eventLog{}
+	syncer := &shutdownSyncer{addr: ln.Addr().String(), log: events, started: make(chan struct{})}
+	deps := e.deps(ln)
+	deps.NewSyncer = func(*config.Config) (Syncer, error) { return syncer, nil }
+	deps.Systemd = &closeRecorder{Fake: e.fake, log: events}
+	stop := e.start(t, deps)
+
+	<-syncer.started // the worker is inside a reconcile
+	waitFor(t, func() bool {
+		c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+		if err == nil {
+			_ = c.Close()
+		}
+		return err == nil
+	})
+	if err := stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// server first, then the worker, then D-Bus
+	if want := []string{"worker cancelled", "dbus closed"}; !slices.Equal(events.all(), want) {
+		t.Fatalf("shutdown events = %q, want %q", events.all(), want)
+	}
+}
+
 func TestRunWithoutWebhook(t *testing.T) {
 	e := newRunEnv(t)
 	sha := e.repo.commit("A", map[string]string{"system/web/web.container": ctr("web:1")})
@@ -177,6 +264,43 @@ func TestRunWebhookListenFailure(t *testing.T) {
 	}
 	if !e.fake.Closed() {
 		t.Error("systemd manager not closed")
+	}
+}
+
+func TestRunClosesUnusedListener(t *testing.T) {
+	e := newRunEnv(t)
+	sha := e.repo.commit("A", map[string]string{"system/web/web.container": ctr("web:1")})
+
+	// webhook.listen unset: the listener is never served and is closed
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := e.start(t, e.deps(ln))
+	e.waitStatus(t, "applied "+short(sha))
+	if err := stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	assertClosed(t, ln, "without webhook.listen")
+
+	// a setup error after the listener was handed over still closes it
+	e = newRunEnv(t)
+	e.cfg.Webhook = config.Webhook{Listen: "127.0.0.1:0", SecretFile: filepath.Join(t.TempDir(), "missing")}
+	ln, err = net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), e.cfg, e.deps(ln)); err == nil {
+		t.Fatal("missing secret: want error")
+	}
+	assertClosed(t, ln, "after a setup error")
+}
+
+func assertClosed(t *testing.T, ln net.Listener, when string) {
+	t.Helper()
+	if c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second); err == nil {
+		_ = c.Close()
+		t.Errorf("listener not closed %s", when)
 	}
 }
 

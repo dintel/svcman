@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,14 +20,16 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v5/plumbing/storer"
+	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/server"
 	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
 	"github.com/go-git/go-git/v5/storage/filesystem"
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/dima/svcman/internal/config"
+	"github.com/dima/svcman/internal/hostkeys"
 )
 
 const testScheme = "svcmantest"
@@ -311,11 +314,16 @@ func TestSyncErrors(t *testing.T) {
 		}
 	})
 	t.Run("cancelled context", func(t *testing.T) {
-		s := newSyncer(t, t.TempDir(), urlA, "main", map[string]*srcRepo{urlA: src})
+		state := t.TempDir()
+		s := newSyncer(t, state, urlA, "main", map[string]*srcRepo{urlA: src})
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := s.Sync(ctx); err == nil {
-			t.Fatal("expected error")
+		if _, err := s.Sync(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		// cancellation is not a local error: the clone created before the fetch is kept
+		if _, err := os.Stat(filepath.Join(state, "repo.git", "HEAD")); err != nil {
+			t.Fatalf("clone removed after cancellation: %v", err)
 		}
 	})
 }
@@ -372,6 +380,94 @@ func TestFilesCommitErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertFiles(t, got, map[string]string{"ok": "x"})
+}
+
+// blockingTransport never answers: every session blocks until its context is done.
+type blockingTransport struct{ transport.Transport }
+
+func (blockingTransport) NewUploadPackSession(*transport.Endpoint, transport.AuthMethod) (transport.UploadPackSession, error) {
+	return blockingSession{}, nil
+}
+
+type blockingSession struct{ transport.UploadPackSession }
+
+func (blockingSession) AdvertisedReferencesContext(ctx context.Context) (*packp.AdvRefs, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (blockingSession) Close() error { return nil }
+
+func TestSyncTimeout(t *testing.T) {
+	s, err := New(Options{
+		Repo:      config.Repo{URL: "svcmanblock://host/r.git", Branch: "main"},
+		StateDir:  t.TempDir(),
+		Timeout:   50 * time.Millisecond,
+		Transport: blockingTransport{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err = s.Sync(context.Background())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Sync took %v despite a 50ms timeout", d)
+	}
+	d, err := New(Options{Repo: config.Repo{URL: "https://example.com/r.git"}})
+	if err != nil || d.opts.Timeout != DefaultTimeout {
+		t.Errorf("default timeout = %v, %v", d.opts.Timeout, err)
+	}
+}
+
+func TestFilesUnsafeNames(t *testing.T) {
+	for _, name := range []string{"..", ".", ".git", ".GIT", "a/b", `a\b`} {
+		t.Run(name, func(t *testing.T) {
+			src := newSrcRepo(t)
+			inner := src.tree(files("evil.container", "[Container]\n"))
+			entries := []object.TreeEntry{
+				{Name: name, Mode: filemode.Dir, Hash: inner},
+				{Name: "ok.container", Mode: filemode.Regular, Hash: src.blob("[Container]\n")},
+			}
+			sort.Sort(object.TreeEntrySorter(entries))
+			o := src.st.NewEncodedObject()
+			if err := (&object.Tree{Entries: entries}).Encode(o); err != nil {
+				t.Fatal(err)
+			}
+			sysTree := src.store(o)
+			root := []object.TreeEntry{{Name: "system", Mode: filemode.Dir, Hash: sysTree}}
+			o = src.st.NewEncodedObject()
+			if err := (&object.Tree{Entries: root}).Encode(o); err != nil {
+				t.Fatal(err)
+			}
+			sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(1700000000, 0)}
+			c := &object.Commit{Author: sig, Committer: sig, Message: "c", TreeHash: src.store(o)}
+			o = src.st.NewEncodedObject()
+			if err := c.Encode(o); err != nil {
+				t.Fatal(err)
+			}
+			ch := src.store(o)
+			if err := src.st.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("main"), ch)); err != nil {
+				t.Fatal(err)
+			}
+
+			s := newSyncer(t, t.TempDir(), urlA, "main", map[string]*srcRepo{urlA: src})
+			mustSync(t, s)
+			for _, dir := range []string{"system", "."} {
+				got, err := s.Files(ch.String(), dir)
+				var ce *CommitError
+				if !errors.As(err, &ce) {
+					t.Fatalf("Files(%s) = %v, %v; want *CommitError", dir, keys(got), err)
+				}
+				if len(ce.Problems) != 1 || ce.Problems[0].Path != "system" ||
+					!strings.Contains(ce.Problems[0].Msg, "name") {
+					t.Errorf("problems = %+v", ce.Problems)
+				}
+			}
+		})
+	}
 }
 
 func TestFilesTreeUnavailable(t *testing.T) {
@@ -447,17 +543,12 @@ func TestAuthSSHBadKey(t *testing.T) {
 var _ storer.Storer = (*filesystem.Storage)(nil)
 
 func TestAuthSSH(t *testing.T) {
-	dir := t.TempDir()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pemBlock, err := ssh.MarshalPrivateKey(priv, "")
 	if err != nil {
-		t.Fatal(err)
-	}
-	key := filepath.Join(dir, "id")
-	if err := os.WriteFile(key, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	hostPub, _, err := ed25519.GenerateKey(rand.Reader)
@@ -468,41 +559,62 @@ func TestAuthSSH(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	line := knownhosts.Line([]string{"[example.com]:2222"}, sshPub) + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "known_hosts"), []byte(line), 0o600); err != nil {
-		t.Fatal(err)
+
+	tests := []struct {
+		name, url, user string
+		host            string
+		port            int
+	}{
+		{"ssh url with port", "ssh://deploy@example.com:2222/r.git", "deploy", "example.com", 2222},
+		{"scp style", "git@example.com:org/r.git", "git", "example.com", 22},
+		{"ipv6", "ssh://git@[::1]:2222/r.git", "git", "::1", 2222},
 	}
-	s, err := New(Options{
-		Repo:     config.Repo{URL: "ssh://deploy@example.com:2222/r.git", Auth: config.Auth{SSHKeyFile: key}},
-		StateDir: dir,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a, err := s.auth()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pk, ok := a.(*gitssh.PublicKeys)
-	if !ok {
-		t.Fatalf("auth type %T", a)
-	}
-	if pk.User != "deploy" {
-		t.Errorf("user = %q, want deploy", pk.User)
-	}
-	if pk.HostKeyCallback == nil {
-		t.Fatal("no host key callback")
-	}
-	if len(pk.HostKeyAlgorithms) != 1 || pk.HostKeyAlgorithms[0] != ssh.KeyAlgoED25519 {
-		t.Errorf("host key algorithms = %v, want [%s]", pk.HostKeyAlgorithms, ssh.KeyAlgoED25519)
-	}
-	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2222}
-	if err := pk.HostKeyCallback("example.com:2222", addr, sshPub); err != nil {
-		t.Errorf("trusted key rejected: %v", err)
-	}
-	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	other, _ := ssh.NewPublicKey(otherPub)
-	if err := pk.HostKeyCallback("example.com:2222", addr, other); err == nil {
-		t.Error("untrusted key accepted")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			key := filepath.Join(dir, "id")
+			if err := os.WriteFile(key, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// known_hosts as `svcman trust-host` writes it
+			kh, _ := hostkeys.Merge(nil, hostkeys.Address(tt.host, tt.port), []ssh.PublicKey{sshPub})
+			if err := os.WriteFile(filepath.Join(dir, "known_hosts"), kh, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			s, err := New(Options{
+				Repo:     config.Repo{URL: tt.url, Auth: config.Auth{SSHKeyFile: key}},
+				StateDir: dir,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := s.auth()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pk, ok := a.(*gitssh.PublicKeys)
+			if !ok {
+				t.Fatalf("auth type %T", a)
+			}
+			if pk.User != tt.user {
+				t.Errorf("user = %q, want %q", pk.User, tt.user)
+			}
+			if pk.HostKeyCallback == nil {
+				t.Fatal("no host key callback")
+			}
+			if len(pk.HostKeyAlgorithms) != 1 || pk.HostKeyAlgorithms[0] != ssh.KeyAlgoED25519 {
+				t.Errorf("host key algorithms = %v, want [%s]", pk.HostKeyAlgorithms, ssh.KeyAlgoED25519)
+			}
+			hostport := net.JoinHostPort(tt.host, strconv.Itoa(tt.port))
+			addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: tt.port}
+			if err := pk.HostKeyCallback(hostport, addr, sshPub); err != nil {
+				t.Errorf("trusted key rejected: %v", err)
+			}
+			otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+			other, _ := ssh.NewPublicKey(otherPub)
+			if err := pk.HostKeyCallback(hostport, addr, other); err == nil {
+				t.Error("untrusted key accepted")
+			}
+		})
 	}
 }

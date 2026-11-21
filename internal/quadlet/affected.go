@@ -1,8 +1,9 @@
 package quadlet
 
 import (
+	"maps"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -13,9 +14,9 @@ import (
 //   - a support file restarts the units of the nearest ancestor directory, its own included,
 //     that directly contains quadlet files; with no such directory it is reported as a warning
 //
-// The marker file affects nothing.
-func AffectedUnits(paths []string, tree Tree) ([]string, []Issue) {
-	units := UnitNames(tree)
+// The marker file affects nothing. rep is the validation report of the new tree.
+func AffectedUnits(paths []string, rep *Report) ([]string, []Issue) {
+	units := rep.Units
 
 	// quadlet files of the new tree, and the directories that directly hold them
 	var quadlets []File
@@ -58,13 +59,8 @@ func AffectedUnits(paths []string, tree Tree) ([]string, []Issue) {
 		}
 	}
 
-	res := make([]string, 0, len(set))
-	for u := range set {
-		res = append(res, u)
-	}
-	sort.Strings(res)
-	sortIssues(warnings)
-	return res, warnings
+	SortIssues(warnings)
+	return slices.Sorted(maps.Keys(set)), warnings
 }
 
 // nearestQuadletDir walks from the file's directory up to the root and returns the units of

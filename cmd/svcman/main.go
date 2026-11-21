@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -164,7 +163,7 @@ func cmdRun(ctx context.Context, e env, configPath string, args []string) error 
 	for _, w := range cfg.Warnings() {
 		e.log.Warn("config", "warning", w)
 	}
-	mgr, err := systemd.NewDBus(ctx)
+	mgr, err := systemd.NewDBus()
 	if err != nil {
 		return err
 	}
@@ -201,12 +200,7 @@ func cmdValidate(_ context.Context, e env, _ string, args []string) error {
 	}
 	rep := quadlet.Validate(tree)
 	errs := append(readIssues, rep.Errors...)
-	sort.SliceStable(errs, func(a, b int) bool {
-		if errs[a].File != errs[b].File {
-			return errs[a].File < errs[b].File
-		}
-		return errs[a].Line < errs[b].Line
-	})
+	quadlet.SortIssues(errs)
 
 	for _, i := range errs {
 		_, _ = fmt.Fprintln(e.stdout, i.String())

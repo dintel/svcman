@@ -2,9 +2,13 @@ package systemd
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 )
+
+// ErrFakeClosed is returned by a Fake's calls after Close.
+var ErrFakeClosed = errors.New("systemd fake: connection closed")
 
 // Operation names recorded by Fake.
 const (
@@ -26,7 +30,8 @@ type Call struct {
 // unit reports for it. ReloadErr is returned by Reload. CancelOn names an
 // operation (OpReload, OpStop, OpStartOrRestart) that is recorded and then fails
 // with context.Canceled as a call-level error, simulating a shutdown mid-wait.
-// A Fake also returns ctx.Err() when called with an already cancelled context.
+// A Fake also returns ctx.Err() when called with an already cancelled context, and
+// ErrFakeClosed for any call after Close (a closed D-Bus connection fails too).
 type Fake struct {
 	mu         sync.Mutex
 	UnitErrors map[string]error
@@ -43,7 +48,7 @@ func NewFake() *Fake { return &Fake{UnitErrors: map[string]error{}} }
 func (f *Fake) Reload(ctx context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := f.check(ctx); err != nil {
 		return err
 	}
 	f.calls = append(f.calls, Call{Op: OpReload})
@@ -57,7 +62,7 @@ func (f *Fake) Reload(ctx context.Context) error {
 func (f *Fake) Stop(ctx context.Context, units []string) (map[string]error, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := f.check(ctx); err != nil {
 		return map[string]error{}, err
 	}
 	f.calls = append(f.calls, Call{Op: OpStop, Units: slices.Clone(units)})
@@ -71,7 +76,7 @@ func (f *Fake) Stop(ctx context.Context, units []string) (map[string]error, erro
 func (f *Fake) StartOrRestart(ctx context.Context, start, restart []string) (map[string]error, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := f.check(ctx); err != nil {
 		return map[string]error{}, err
 	}
 	f.calls = append(f.calls, Call{Op: OpStartOrRestart, Units: slices.Clone(start), Restart: slices.Clone(restart)})
@@ -107,6 +112,14 @@ func (f *Fake) Closed() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.closed
+}
+
+// check returns the call-level error of a call made now; f.mu must be held.
+func (f *Fake) check(ctx context.Context) error {
+	if f.closed {
+		return ErrFakeClosed
+	}
+	return ctx.Err()
 }
 
 func (f *Fake) unitErrors(units []string) map[string]error {

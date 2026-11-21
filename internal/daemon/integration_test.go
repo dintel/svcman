@@ -336,8 +336,12 @@ func TestIntegrationScriptedHistory(t *testing.T) {
 	e.writeTarget("mon/mon.container", ctr("mon:local"))
 	for i := range 3 {
 		st = e.runExpect(fmt.Sprintf("E collision %d", i), nil, shaD)
-		if st.LastError == "" || st.RejectedSHA != "" {
+		if !strings.Contains(st.LastError, "host conflict: mon/mon.container: exists on the host") ||
+			st.RejectedSHA != "" {
 			t.Errorf("E collision %d: state = %+v", i, st)
+		}
+		if got := e.targetFiles()["mon/mon.container"]; got != ctr("mon:local") {
+			t.Errorf("E collision %d: unowned file changed to %q", i, got)
 		}
 	}
 	if err := os.Remove(filepath.Join(e.targetDir, "mon", "mon.container")); err != nil {

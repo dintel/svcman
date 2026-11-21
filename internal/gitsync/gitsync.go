@@ -41,8 +41,19 @@ const (
 // ErrHostKeysNotTrusted is returned for ssh URLs when <state_dir>/known_hosts is missing.
 var ErrHostKeysNotTrusted = errors.New("host keys not trusted, run `svcman trust-host`")
 
-// ErrTreeUnavailable is returned by Files when the commit or one of its objects can't be read.
+// ErrTreeUnavailable is returned by Files when the clone, the commit or one of its objects
+// doesn't exist (e.g. the commit was pruned by a force-push). Other read failures, such as
+// local I/O errors, are returned without it.
 var ErrTreeUnavailable = errors.New("tree unavailable")
+
+// readError wraps a failure to read what from the clone, marking missing objects and a
+// missing clone with ErrTreeUnavailable.
+func readError(what string, err error) error {
+	if errors.Is(err, plumbing.ErrObjectNotFound) || errors.Is(err, git.ErrRepositoryNotExists) {
+		return fmt.Errorf("%w: %s: %v", ErrTreeUnavailable, what, err)
+	}
+	return fmt.Errorf("read %s: %w", what, err)
+}
 
 // Problem is one reason a commit can't be applied.
 type Problem struct {
@@ -119,6 +130,11 @@ func (s *Syncer) branchRef() plumbing.ReferenceName {
 	return plumbing.NewBranchReferenceName(s.opts.Repo.Branch)
 }
 
+// refSpec is the forced refspec mirroring the branch into the bare clone.
+func (s *Syncer) refSpec() gitconfig.RefSpec {
+	return gitconfig.RefSpec(fmt.Sprintf("+%s:%s", s.branchRef(), s.branchRef()))
+}
+
 // Sync fetches the branch (cloning first if needed) and returns its head commit sha.
 // Errors opening or reading the local clone cause one delete-and-re-clone; network and
 // auth errors are returned as they are.
@@ -147,10 +163,9 @@ func (s *Syncer) sync(ctx context.Context, auth transport.AuthMethod) (string, e
 	if err != nil {
 		return "", err
 	}
-	spec := gitconfig.RefSpec(fmt.Sprintf("+%s:%s", s.branchRef(), s.branchRef()))
 	err = repo.FetchContext(ctx, &git.FetchOptions{
 		RemoteName: remoteName,
-		RefSpecs:   []gitconfig.RefSpec{spec},
+		RefSpecs:   []gitconfig.RefSpec{s.refSpec()},
 		Auth:       auth,
 		Tags:       git.NoTags,
 		Force:      true,
@@ -210,11 +225,10 @@ func (s *Syncer) create() (*git.Repository, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init bare clone: %w", err)
 	}
-	spec := gitconfig.RefSpec(fmt.Sprintf("+%s:%s", s.branchRef(), s.branchRef()))
 	if _, err := repo.CreateRemote(&gitconfig.RemoteConfig{
 		Name:  remoteName,
 		URLs:  []string{s.opts.Repo.URL},
-		Fetch: []gitconfig.RefSpec{spec},
+		Fetch: []gitconfig.RefSpec{s.refSpec()},
 	}); err != nil {
 		return nil, fmt.Errorf("configure remote: %w", err)
 	}
@@ -266,6 +280,8 @@ func (s *Syncer) auth() (transport.AuthMethod, error) {
 			port = 22
 		}
 		keys.HostKeyCallback = db.HostKeyCallback()
+		// ep.Host keeps the brackets of an IPv6 literal ("[::1]"), so plain concatenation
+		// gives the known_hosts form; net.JoinHostPort would bracket it twice
 		keys.HostKeyAlgorithms = db.HostKeyAlgorithms(ep.Host + ":" + strconv.Itoa(port))
 		return keys, nil
 	case config.URLHTTPS:
@@ -285,14 +301,15 @@ func (s *Syncer) auth() (transport.AuthMethod, error) {
 }
 
 // Files returns every file under dir (relative to the repo root) in commit sha, keyed by
-// slash-separated paths relative to dir. A missing dir, symlinks and submodules give a
-// *CommitError; an unreadable sha or object gives an error wrapping ErrTreeUnavailable.
+// slash-separated paths relative to dir. A missing dir, symlinks, submodules and unsafe
+// entry names give a *CommitError; a missing sha or object gives an error wrapping
+// ErrTreeUnavailable.
 func (s *Syncer) Files(sha, dir string) (map[string][]byte, error) {
 	repo := s.repo
 	if repo == nil {
 		r, err := git.PlainOpen(s.dir)
 		if err != nil {
-			return nil, fmt.Errorf("%w: open clone: %v", ErrTreeUnavailable, err)
+			return nil, readError("open clone", err)
 		}
 		repo = r
 	}
@@ -301,11 +318,11 @@ func (s *Syncer) Files(sha, dir string) (map[string][]byte, error) {
 	}
 	commit, err := repo.CommitObject(plumbing.NewHash(sha))
 	if err != nil {
-		return nil, fmt.Errorf("%w: commit %s: %v", ErrTreeUnavailable, sha, err)
+		return nil, readError("commit "+sha, err)
 	}
 	tree, err := commit.Tree()
 	if err != nil {
-		return nil, fmt.Errorf("%w: tree of %s: %v", ErrTreeUnavailable, sha, err)
+		return nil, readError("tree of "+sha, err)
 	}
 
 	dir = path.Clean(strings.TrimPrefix(filepath.ToSlash(dir), "/"))
@@ -315,12 +332,12 @@ func (s *Syncer) Files(sha, dir string) (map[string][]byte, error) {
 		case errors.Is(err, object.ErrEntryNotFound), errors.Is(err, object.ErrDirectoryNotFound):
 			return nil, &CommitError{Problems: []Problem{{Path: dir, Msg: "path not found in commit"}}}
 		case err != nil:
-			return nil, fmt.Errorf("%w: %s: %v", ErrTreeUnavailable, dir, err)
+			return nil, readError(dir, err)
 		case entry.Mode != filemode.Dir:
 			return nil, &CommitError{Problems: []Problem{{Path: dir, Msg: "path is not a directory"}}}
 		}
 		if tree, err = repo.TreeObject(entry.Hash); err != nil {
-			return nil, fmt.Errorf("%w: %s: %v", ErrTreeUnavailable, dir, err)
+			return nil, readError(dir, err)
 		}
 	}
 
@@ -332,6 +349,19 @@ func (s *Syncer) Files(sha, dir string) (map[string][]byte, error) {
 		return nil, &CommitError{Problems: w.problems}
 	}
 	return w.files, nil
+}
+
+// badName returns why a tree entry name can't be mirrored to disk, or "" if it can. git
+// itself never creates such names, but a crafted tree object can hold them, and they
+// would let a path escape the target dir.
+func badName(name string) string {
+	switch {
+	case name == "", name == ".", name == "..", strings.EqualFold(name, ".git"):
+		return fmt.Sprintf("invalid file name %q", name)
+	case strings.ContainsAny(name, "/\\\x00"):
+		return fmt.Sprintf("file name %q contains a path separator or NUL", name)
+	}
+	return ""
 }
 
 type walker struct {
@@ -354,11 +384,20 @@ func (w *walker) walk(tree *object.Tree, prefix string) error {
 		if prefix != "" {
 			rel = prefix + "/" + e.Name
 		}
+		if msg := badName(e.Name); msg != "" {
+			// the name itself is unsafe, so report the directory holding it
+			at := w.base
+			if prefix != "" {
+				at = w.fullPath(prefix)
+			}
+			w.problems = append(w.problems, Problem{Path: at, Msg: msg})
+			continue
+		}
 		switch e.Mode {
 		case filemode.Dir:
 			sub, err := w.repo.TreeObject(e.Hash)
 			if err != nil {
-				return fmt.Errorf("%w: %s: %v", ErrTreeUnavailable, w.fullPath(rel), err)
+				return readError(w.fullPath(rel), err)
 			}
 			if err := w.walk(sub, rel); err != nil {
 				return err
@@ -370,7 +409,7 @@ func (w *walker) walk(tree *object.Tree, prefix string) error {
 		case filemode.Regular, filemode.Executable, filemode.Deprecated:
 			data, err := w.readBlob(e.Hash)
 			if err != nil {
-				return fmt.Errorf("%w: %s: %v", ErrTreeUnavailable, w.fullPath(rel), err)
+				return readError(w.fullPath(rel), err)
 			}
 			w.files[rel] = data
 		default:
