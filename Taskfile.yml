@@ -1,0 +1,74 @@
+# https://taskfile.dev  —  run `task` to list tasks
+version: '3'
+
+vars:
+  VERSION:
+    sh: git describe --tags --always --dirty 2>/dev/null || echo dev
+  GOARCH:
+    sh: go env GOARCH
+  LDFLAGS: -s -w -X main.version={{.VERSION}}
+
+env:
+  CGO_ENABLED: '0'
+
+tasks:
+  default:
+    cmds:
+      - task --list
+    silent: true
+
+  build:
+    desc: Static binary in bin/svcman, version from git describe
+    cmds:
+      - go build -trimpath -ldflags "{{.LDFLAGS}}" -o bin/svcman ./cmd/svcman
+
+  test:
+    desc: Run tests (no git binary, root or systemd needed)
+    cmds:
+      - go test ./...
+
+  test:race:
+    desc: Run tests with the race detector (run before committing)
+    env:
+      CGO_ENABLED: '1'
+    cmds:
+      - go test -race ./...
+
+  lint:
+    desc: Run the installed golangci-lint (v2, default linters)
+    preconditions:
+      - sh: command -v golangci-lint
+        msg: 'golangci-lint not found: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest'
+    cmds:
+      - golangci-lint run ./...
+
+  check:
+    desc: vet, race tests, the no-os/exec rule and lint (what CI runs)
+    cmds:
+      - go vet ./...
+      - task: test:race
+      - task: no-exec
+      - task: lint
+
+  no-exec:
+    desc: Fail if os/exec is imported outside the opt-in quadlet test
+    cmds:
+      - |
+        hits=$(grep -rln '"os/exec"' --include='*.go' . | grep -v '^./internal/quadlet/quadlet_dryrun_test.go$' || true)
+        if [ -n "$hits" ]; then echo "os/exec imported in: $hits"; exit 1; fi
+    silent: true
+
+  package:
+    desc: 'Release archive build/svcman_linux_<arch>.tar.gz (task package GOARCH=arm64)'
+    vars:
+      PKG: svcman_linux_{{.GOARCH}}
+    cmds:
+      - rm -rf build/{{.PKG}} && mkdir -p build/{{.PKG}}
+      - GOOS=linux GOARCH={{.GOARCH}} go build -trimpath -ldflags "{{.LDFLAGS}}" -o build/{{.PKG}}/svcman ./cmd/svcman
+      - cp dist/svcman.service dist/config.example.yaml README.md build/{{.PKG}}/
+      - tar -C build -czf build/{{.PKG}}.tar.gz {{.PKG}}
+
+  clean:
+    desc: Remove bin/ and build/
+    cmds:
+      - rm -rf bin build

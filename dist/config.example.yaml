@@ -1,0 +1,43 @@
+# svcman configuration, installed as /etc/svcman/config.yaml (mode 0600).
+#
+# The service runs with ProtectHome=yes, so it can't read anything under /root or
+# /home. Keep the config, the deploy key, the token and the webhook secret in
+# /etc/svcman/, each with mode 0600.
+
+repo:
+  # ssh:// URL, scp-style ssh URL (git@host:org/repo.git) or https:// URL.
+  # For ssh, run `svcman trust-host` once before starting the service.
+  url: git@git.example.com:infra/quadlets.git
+
+  # branch to deploy (default: main). Protect it and require reviews.
+  branch: main
+
+  # directory inside the repo mirrored into target_dir (default: ".")
+  path: system
+
+  # exactly one of ssh_key_file (ssh URLs) or token_file (https URLs)
+  auth:
+    # read-only deploy key
+    ssh_key_file: /etc/svcman/deploy_key
+    # token_file: /etc/svcman/token
+    # basic-auth user sent with the token (default: x-access-token)
+    # token_user: x-access-token
+
+# how often to fetch the repo (default: 60s, minimum: 10s)
+poll_interval: 60s
+
+# optional webhook for immediate syncs on push. Polling alone works fine.
+# The listener has no TLS: keep it on 127.0.0.1 behind a reverse proxy or tunnel.
+# webhook:
+#   listen: 127.0.0.1:8080
+#   # HMAC secret shared with GitHub/Forgejo
+#   secret_file: /etc/svcman/webhook_secret
+
+# where quadlet files are written (default: /etc/containers/systemd).
+# Changing it requires editing ConfigurationDirectory= in svcman.service, since
+# ProtectSystem=strict makes everything else read-only.
+target_dir: /etc/containers/systemd
+
+# bare clone, known_hosts and state.json (default: /var/lib/svcman).
+# Matches StateDirectory=svcman in svcman.service.
+state_dir: /var/lib/svcman

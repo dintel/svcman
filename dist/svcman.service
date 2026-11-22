@@ -1,0 +1,32 @@
+[Unit]
+Description=svcman: GitOps sync of podman quadlets
+Documentation=https://github.com/dintel/svcman
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/svcman run
+Restart=on-failure
+RestartSec=5s
+
+# /var/lib/svcman: bare clone of the (private) repo, known_hosts, manifest.json and
+# state.json. Root only; the mode is reset to 0700 on every start.
+StateDirectory=svcman
+StateDirectoryMode=0700
+
+# target_dir. Creates /etc/containers/systemd (and parents) if missing and keeps it
+# writable under ProtectSystem=strict. The mode is reset to 0755 on every start.
+# If you change target_dir in config.yaml, change this line to match
+# (the path is relative to /etc).
+ConfigurationDirectory=containers/systemd
+ConfigurationDirectoryMode=0755
+
+# hardening. Keys and tokens must live outside /root and /home (use /etc/svcman/).
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
