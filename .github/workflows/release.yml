@@ -1,5 +1,5 @@
 # Push a tag like v0.1.0 to publish a GitHub release with linux amd64/arm64 archives,
-# SHA256SUMS and install.sh.
+# .deb packages, SHA256SUMS and install.sh.
 name: release
 
 on:
@@ -32,14 +32,14 @@ jobs:
       - name: package
         run: |
           for arch in amd64 arm64; do
-            task package GOARCH=$arch VERSION=${GITHUB_REF_NAME}
+            task deb GOARCH=$arch VERSION=${GITHUB_REF_NAME}
           done
           cp dist/install.sh build/
-          cd build && sha256sum svcman_linux_*.tar.gz install.sh > SHA256SUMS
+          cd build && sha256sum svcman_linux_*.tar.gz svcman_*.deb install.sh > SHA256SUMS
 
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            build/svcman_linux_*.tar.gz build/install.sh build/SHA256SUMS
+            build/svcman_linux_*.tar.gz build/svcman_*.deb build/install.sh build/SHA256SUMS

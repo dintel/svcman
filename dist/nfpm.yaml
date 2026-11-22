@@ -1,0 +1,35 @@
+# Debian package, built by `task deb` (nfpm). Paths are relative to the repo root.
+# The task stages the binary and unit in build/deb/ and sets DEB_ARCH and DEB_VERSION.
+name: svcman
+arch: ${DEB_ARCH}
+platform: linux
+version: ${DEB_VERSION}
+section: admin
+priority: optional
+maintainer: Dmitry Zbarski
+homepage: https://github.com/dintel/svcman
+description: |
+  GitOps sync of podman quadlets.
+  Syncs quadlet files from a git repo's main branch into /etc/containers/systemd
+  and starts, restarts and stops the generated units.
+depends:
+  - systemd
+recommends:
+  - podman (>= 5.0)
+contents:
+  - src: build/deb/svcman
+    dst: /usr/bin/svcman
+    file_info: {mode: 0755}
+  - src: build/deb/svcman.service
+    dst: /usr/lib/systemd/system/svcman.service
+    file_info: {mode: 0644}
+  - src: dist/config.example.yaml
+    dst: /usr/share/doc/svcman/config.example.yaml
+    file_info: {mode: 0644}
+  - src: README.md
+    dst: /usr/share/doc/svcman/README.md
+    file_info: {mode: 0644}
+scripts:
+  postinstall: dist/deb/postinst
+  preremove: dist/deb/prerm
+  postremove: dist/deb/postrm

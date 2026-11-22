@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+	systemctl daemon-reload || true
+fi
+# purge removes the clone and state; /etc/svcman (keys, config) and the deployed
+# quadlet files are left in place
+if [ "$1" = purge ]; then
+	rm -rf /var/lib/svcman
+fi

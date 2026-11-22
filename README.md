@@ -97,7 +97,17 @@ A prefix drop-in that matches no unit is a warning. Podman's quadlet generator r
 
 ### From a release
 
-Releases contain static linux amd64 and arm64 binaries. As root:
+Releases contain static linux amd64 and arm64 binaries, as `.deb` packages and as archives with an install script.
+
+On Debian and Ubuntu, download the `.deb` for your architecture from the [releases page](https://github.com/dintel/svcman/releases) and, as root:
+
+```sh
+apt install ./svcman_0.1.0_amd64.deb
+```
+
+The package installs `/usr/bin/svcman` and `/usr/lib/systemd/system/svcman.service`, and creates `/etc/svcman/config.yaml` (0600) from the example unless it already exists. A fresh install isn't enabled or started; continue with steps 2–4 below (step 4 only needs the `systemctl` commands). An upgrade restarts svcman if it's running. Removing the package stops and disables the service; purging it also deletes `/var/lib/svcman`, but `/etc/svcman` and the deployed quadlet files stay. Don't mix it with `install.sh`: its `/etc/systemd/system/svcman.service` would override the package's unit.
+
+On other distributions, as root:
 
 ```sh
 curl -fsSLO https://github.com/dintel/svcman/releases/latest/download/install.sh
@@ -260,6 +270,7 @@ task check   # vet, race tests, the no-os/exec rule and lint: what CI runs
 task lint    # installed golangci-lint v2 (must be built with Go 1.27+)
 task build   # static binary in bin/svcman, version from git describe
 task package GOARCH=arm64   # release archive in build/
+task deb GOARCH=arm64       # release archive plus .deb in build/ (nfpm via go run)
 ```
 
-To release, push a tag: `git tag -s v0.1.0 && git push origin v0.1.0`. The `release` workflow runs the tests, builds both archives and publishes them with `install.sh` and `SHA256SUMS`.
+To release, push a tag: `git tag -s v0.1.0 && git push origin v0.1.0`. The `release` workflow runs the tests, builds the archives and `.deb` packages for both architectures and publishes them with `install.sh` and `SHA256SUMS`.

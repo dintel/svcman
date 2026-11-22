@@ -7,6 +7,7 @@ vars:
   GOARCH:
     sh: go env GOARCH
   LDFLAGS: -s -w -X main.version={{.VERSION}}
+  NFPM: github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
 
 env:
   CGO_ENABLED: '0'
@@ -67,6 +68,22 @@ tasks:
       - GOOS=linux GOARCH={{.GOARCH}} go build -trimpath -ldflags "{{.LDFLAGS}}" -o build/{{.PKG}}/svcman ./cmd/svcman
       - cp dist/svcman.service dist/config.example.yaml README.md build/{{.PKG}}/
       - tar -C build -czf build/{{.PKG}}.tar.gz {{.PKG}}
+
+  deb:
+    desc: 'Debian package build/svcman_<version>_<arch>.deb (task deb GOARCH=arm64)'
+    vars:
+      PKG_DIR: build/svcman_linux_{{.GOARCH}}
+      # Debian versions must start with a digit: v1.2.3 -> 1.2.3, untagged -> 0.0.0~git<describe>
+      DEB_VERSION:
+        sh: v='{{.VERSION}}'; case "$v" in v[0-9]*) echo "${v#v}" | tr - '~' ;; *) echo "0.0.0~git$v" | tr - . ;; esac
+    cmds:
+      - task: package
+      - rm -rf build/deb && mkdir -p build/deb && cp {{.PKG_DIR}}/svcman build/deb/
+      - sed 's|/usr/local/bin/svcman|/usr/bin/svcman|' dist/svcman.service > build/deb/svcman.service
+      # GOARCH is reset to the host's so `go run` builds nfpm for this machine
+      - >-
+        DEB_ARCH={{.GOARCH}} DEB_VERSION={{.DEB_VERSION}} GOARCH=$(go env GOHOSTARCH)
+        go run {{.NFPM}} package -f dist/nfpm.yaml -p deb -t build/svcman_{{.DEB_VERSION}}_{{.GOARCH}}.deb
 
   clean:
     desc: Remove bin/ and build/

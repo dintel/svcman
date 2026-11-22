@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+[ "$1" = configure ] || exit 0
+
+install -d -m 0700 /etc/svcman
+if [ ! -e /etc/svcman/config.yaml ]; then
+	install -m 0600 /usr/share/doc/svcman/config.example.yaml /etc/svcman/config.yaml
+fi
+
+if [ -d /run/systemd/system ]; then
+	systemctl daemon-reload
+	# upgrade: restart if running; a fresh install is not enabled or started
+	systemctl try-restart svcman.service
+fi
+if [ -z "$2" ]; then
+	echo "svcman: edit /etc/svcman/config.yaml, run 'svcman trust-host', then 'systemctl enable --now svcman'"
+fi
