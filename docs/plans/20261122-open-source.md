@@ -111,14 +111,17 @@
 
 ### Task 4: Publish the new public repo ⚠️ confirm with user first
 
-- [ ] `gh repo rename svcman-private -R dintel/svcman` (stays private; old PR, release, commits, deploy keys and secrets stay there; the new repo needs none: `release.yml` uses only `GITHUB_TOKEN`)
-- [ ] `gh repo create dintel/svcman --public --description "GitOps sync of podman quadlets into systemd"`; `git remote set-url origin git@github.com:dintel/svcman.git`
-- [ ] delete stale tracking refs: `git update-ref -d refs/remotes/origin/main`, `git update-ref -d refs/remotes/origin/svcman`
-- [ ] `git push -u origin main`; wait for `ci` green
-- [ ] `git push origin v0.1.0`; wait for `release` green; set the release notes from the earlier summary
-- [ ] only now verify public installs: `go install github.com/dintel/svcman/cmd/svcman@v0.1.0` (proxy; retry or `GOPROXY=direct` on a transient 404), `curl -fsSLO https://github.com/dintel/svcman/releases/latest/download/install.sh`, download assets and `sha256sum -c SHA256SUMS`
-- [ ] push the quadlets repo; its `validate` run passes
-- [ ] from now on `v0.1.0` must never be moved; fixes go into v0.1.1
+- [x] `gh repo rename svcman-private -R dintel/svcman` (stays private; old PR, release, commits, deploy keys and secrets stay there; the new repo needs none: `release.yml` uses only `GITHUB_TOKEN`)
+- [x] `gh repo create dintel/svcman --public --description "GitOps sync of podman quadlets into systemd"`; `git remote set-url origin git@github.com:dintel/svcman.git`
+- [x] delete stale tracking refs: `git update-ref -d refs/remotes/origin/main`, `git update-ref -d refs/remotes/origin/svcman` (and `origin/HEAD`)
+- [x] `git push -u origin main`; wait for `ci` green
+- [x] `git push origin v0.1.0`; wait for `release` green; set the release notes from the earlier summary (title "Version 0.1.0")
+- [x] only now verify public installs: `go install github.com/dintel/svcman/cmd/svcman@v0.1.0` (proxy; retry or `GOPROXY=direct` on a transient 404), `curl -fsSLO https://github.com/dintel/svcman/releases/latest/download/install.sh`, download assets and `sha256sum -c SHA256SUMS`
+- [x] push the quadlets repo; its `validate` run passes
+- [x] from now on `v0.1.0` must never be moved; fixes go into v0.1.1
+- outcomes: `ci` and `release` passed on the first run; all six release assets download without auth and pass `sha256sum -c SHA256SUMS`; `go install ...@v0.1.0` through the default proxy worked on the first try; fresh https clone has only noreply author/committer/tagger and signed commits; quadlets `validate` passed.
+- ⚠️ a `go install`ed binary prints `svcman dev`: the version is only set by `-ldflags -X` in `task build`, so `svcman version` in the quadlets CI shows `dev`. Candidate fix for v0.1.1: fall back to `debug.ReadBuildInfo()` `Main.Version`.
+- ⚠️ `git grep -i gmail` over all revisions matches only this plan's own check commands (the word, no address); a grep for the address form (at-sign + domain) over all revisions, messages and the tag is empty.
 
 ### Task 5: Public repo settings ⚠️ confirm with user first
 
