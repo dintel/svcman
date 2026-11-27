@@ -125,10 +125,10 @@
 
 ### Task 5: Public repo settings ⚠️ confirm with user first
 
-- [ ] branch protection on `main`: require the `test` check and PRs, block force-push and deletion (as the only admin you can still bypass; drop "require PRs" if direct pushes are wanted)
-- [ ] enable private vulnerability reporting (`gh api -X PUT repos/dintel/svcman/private-vulnerability-reporting`)
-- [ ] topics: `podman`, `quadlet`, `systemd`, `gitops`, `go`; disable wiki and projects
-- [ ] enable Dependabot alerts and security updates
+- [x] branch protection on `main`: require the `test` check, block force-push and deletion; no PRs required (user's choice), admins not enforced so the owner can push directly
+- [x] enable private vulnerability reporting (`gh api -X PUT repos/dintel/svcman/private-vulnerability-reporting`)
+- [x] topics: `podman`, `quadlet`, `systemd`, `gitops`, `go`; disable wiki and projects
+- [x] enable Dependabot alerts and security updates
 
 ### Task 6: Verify acceptance criteria
 - [ ] repo is public and GitHub shows Apache-2.0
