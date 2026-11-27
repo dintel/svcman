@@ -131,10 +131,12 @@
 - [x] enable Dependabot alerts and security updates
 
 ### Task 6: Verify acceptance criteria
-- [ ] repo is public and GitHub shows Apache-2.0
-- [ ] fresh clone of the public repo: Task 2's checks pass on all commits, `git cat-file -p v0.1.0` tagger is noreply, `git grep -i gmail $(git rev-list --all)` empty
-- [ ] `go install …@v0.1.0`, `install.sh` and the `.deb` download work without authentication
-- [ ] quadlets `validate` passes; `task check` passes
+- [x] repo is public and GitHub shows Apache-2.0 (`visibility: PUBLIC`, `licenseInfo.key: apache-2.0`)
+- [x] fresh clone of the public repo: Task 2's checks pass on all commits, `git cat-file -p v0.1.0` tagger is noreply, `git grep -I -i '@gmail' $(git rev-list --all)` empty (the address form: the bare word matches this plan's own check commands)
+  - unauthenticated `--mirror` clone: refs are only `refs/heads/main` and `refs/tags/v0.1.0`; author/committer email only noreply, name only the user's; all 39 commits `G`, dates kept, merge has 2 parents; tagger noreply; `@gmail` in trees, messages and tag body: 0
+- [x] `go install …@v0.1.0`, `install.sh` and the `.deb` download work without authentication
+  - plain curl: `install.sh` (latest), `SHA256SUMS`, `.deb`, linux amd64 tarball (v0.1.0); `sha256sum -c --ignore-missing` all OK; `go install` works, prints `svcman dev` (known issue, see Task 4)
+- [x] quadlets `validate` passes; `task check` passes (latest `validate` on quadlets `main` head: success; `task check`: tests ok, lint 0 issues)
 
 ### Task 7: [Final] Update documentation
 - [ ] CLAUDE.md: license, SECURITY.md, commits use the repo-local noreply email, the old history lives in the private `svcman-private` repo (no personal address in the text)
