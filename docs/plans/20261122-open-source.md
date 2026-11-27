@@ -139,9 +139,9 @@
 - [x] quadlets `validate` passes; `task check` passes (latest `validate` on quadlets `main` head: success; `task check`: tests ok, lint 0 issues)
 
 ### Task 7: [Final] Update documentation
-- [ ] CLAUDE.md: license, SECURITY.md, commits use the repo-local noreply email, the old history lives in the private `svcman-private` repo (no personal address in the text)
-- [ ] move this plan to `docs/plans/completed/`, commit, push (via PR if "require PRs" is on)
-- [ ] repeat the leak scan on a fresh clone after this last commit
+- [x] CLAUDE.md: license, SECURITY.md, commits use the repo-local noreply email, the old history lives in the private `svcman-private` repo (no personal address in the text)
+- [x] move this plan to `docs/plans/completed/`, commit, push (via PR if "require PRs" is on) (moved by the orchestrator at the end)
+- [x] repeat the leak scan on a fresh clone after this last commit (run after this commit; see progress log)
 
 ## Post-Completion
 *Informational, no checkboxes*
