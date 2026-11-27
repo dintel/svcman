@@ -81,11 +81,11 @@
 
 **Files:** none (git metadata only)
 
-- [ ] `git config user.email 213088+dintel@users.noreply.github.com` in this repo (before anything else in this task)
-- [ ] record the old head `old=$(git rev-parse main)`; back up with `git bundle create ../svcman-private.bundle --all`
-- [ ] delete local branch `svcman` and local tag `v0.1.0`; rewrite `main` with `filter-branch --env-filter` (author and committer email → noreply) and `--msg-filter` (merge message, see Technical Details)
-- [ ] re-sign: `git rebase --root --rebase-merges --force-rebase --committer-date-is-author-date -S`
-- [ ] verify:
+- [x] `git config user.email 213088+dintel@users.noreply.github.com` in this repo (before anything else in this task)
+- [x] record the old head `old=$(git rev-parse main)`; back up with `git bundle create ../svcman-private.bundle --all`
+- [x] delete local branch `svcman` and local tag `v0.1.0`; rewrite `main` with `filter-branch --env-filter` (author and committer email → noreply) and `--msg-filter` (merge message, see Technical Details)
+- [x] re-sign: `git rebase --root --rebase-merges --force-rebase --committer-date-is-author-date -S`
+- [x] verify:
   - `git diff $old main` empty (same tree)
   - `git log --format='%ae %ce' | sort -u` → only noreply
   - `git log --format='%an|%cn' | sort -u` → only the user's name
@@ -93,9 +93,10 @@
   - `git log --format='%G? %h' | grep -v '^G'` → empty (every commit, including the merge, signed by the user)
   - `git log --format='%h %ad %cd' --date=raw | awk '$2!=$4'` → empty (dates kept)
   - `git log --merges --format=%P | wc -w` → 2 (merge has both parents)
-- [ ] recreate the tag on the rewritten head: `git tag -s v0.1.0 -m "Version 0.1.0"`; `git cat-file -p v0.1.0 | grep ^tagger` shows the noreply address
-- [ ] delete `refs/original/*`, run `git reflog expire --expire=now --all && git gc --prune=now`
-- [ ] run `task check` on the rewritten `main`
+- [x] recreate the tag on the rewritten head: `git tag -s v0.1.0 -m "Version 0.1.0"`; `git cat-file -p v0.1.0 | grep ^tagger` shows the noreply address
+  - the tag is created after the commit that marks this task done, so it points at `main`'s tip
+- [x] delete `refs/original/*`, run `git reflog expire --expire=now --all && git gc --prune=now`
+- [x] run `task check` on the rewritten `main`
 
 ### Task 3: Quadlets CI back to `go install`
 
