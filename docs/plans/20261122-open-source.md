@@ -104,10 +104,10 @@
 - Modify: `~/projects/quadlets/.github/workflows/validate.yml`
 - Modify: `~/projects/quadlets/CLAUDE.md`
 
-- [ ] replace the unpushed token-based workflow (`209e777`) with `setup-go` + `go install github.com/dintel/svcman/cmd/svcman@v0.1.0` (amend; it was never pushed)
-- [ ] remove the `SVCMAN_TOKEN` text from CLAUDE.md; keep the note to bump the version when hosts are upgraded
-- [ ] set the repo-local `user.email` to the noreply address in the quadlets repo too (its commits stay private, no rewrite)
-- [ ] if a `SVCMAN_TOKEN` secret or PAT was created: delete the secret (`gh secret delete SVCMAN_TOKEN -R dintel/quadlets`) and revoke the PAT
+- [x] replace the unpushed token-based workflow (`209e777`) with `setup-go` + `go install github.com/dintel/svcman/cmd/svcman@v0.1.0` (amend; it was never pushed)
+- [x] remove the `SVCMAN_TOKEN` text from CLAUDE.md; keep the note to bump the version when hosts are upgraded
+- [x] set the repo-local `user.email` to the noreply address in the quadlets repo too (its commits stay private, no rewrite)
+- [x] if a `SVCMAN_TOKEN` secret or PAT was created: delete the secret (`gh secret delete SVCMAN_TOKEN -R dintel/quadlets`) and revoke the PAT (no secret found; if a PAT was created, revoke it at github.com/settings/personal-access-tokens)
 
 ### Task 4: Publish the new public repo ⚠️ confirm with user first
 
