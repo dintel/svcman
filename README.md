@@ -1,5 +1,8 @@
 # svcman
 
+[![CI](https://github.com/dintel/svcman/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dintel/svcman/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/dintel/svcman)](https://github.com/dintel/svcman/releases/latest)
+
 GitOps sync of podman quadlets. svcman is a small Go daemon, run as a root systemd service, that keeps `/etc/containers/systemd` in sync with the quadlet files on the `main` branch of a git repo.
 
 Podman services drift on hosts, and hand-made changes leave no history. With svcman, git is the single source of truth: every change goes through a pull request with review (including changes proposed by AI agents), and the git history is the audit log.
@@ -236,6 +239,8 @@ A valid signature returns 202 and triggers a sync; a bad or missing one returns 
 - Keep keys, tokens and the webhook secret in `/etc/svcman/` with mode 0600.
 - SSH host keys are pinned in `/var/lib/svcman/known_hosts` by `svcman trust-host`; svcman refuses to connect without them.
 
+To report a vulnerability in svcman itself, see [SECURITY.md](SECURITY.md).
+
 ## Operations
 
 - **Failed units are retried on every run.** A unit that fails to start or restart is recorded as a unit error (shown in `svcman status`) and restarted on the next poll, after a daemon-reload (a restart, not a start: a unit whose restart failed may still be running its old config, and starting an active unit does nothing). Quadlet generator errors show up the same way, as "unit not found"; the generator's own message is in the journal (`journalctl -b | grep quadlet`).
@@ -274,3 +279,9 @@ task deb GOARCH=arm64       # release archive plus .deb in build/ (nfpm via go r
 ```
 
 To release, push a tag: `git tag -s v0.1.0 && git push origin v0.1.0`. The `release` workflow runs the tests, builds the archives and `.deb` packages for both architectures and publishes them with `install.sh` and `SHA256SUMS`.
+
+## License
+
+Copyright 2026 Dmitry Zbarski
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).

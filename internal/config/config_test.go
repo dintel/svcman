@@ -271,7 +271,7 @@ func TestWarnings(t *testing.T) {
 }
 
 func TestWarningsUnderHome(t *testing.T) {
-	cfg := &Config{Repo: Repo{Auth: Auth{SSHKeyFile: "/root/.ssh/id_ed25519", TokenFile: "/home/dima/token"}}}
+	cfg := &Config{Repo: Repo{Auth: Auth{SSHKeyFile: "/root/.ssh/id_ed25519", TokenFile: "/home/user/token"}}}
 	cfg.Webhook.SecretFile = "/homework/secret" // not under /home
 	w := cfg.Warnings()
 	if len(w) != 2 {

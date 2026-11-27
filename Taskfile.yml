@@ -66,7 +66,7 @@ tasks:
     cmds:
       - rm -rf build/{{.PKG}} && mkdir -p build/{{.PKG}}
       - GOOS=linux GOARCH={{.GOARCH}} go build -trimpath -ldflags "{{.LDFLAGS}}" -o build/{{.PKG}}/svcman ./cmd/svcman
-      - cp dist/svcman.service dist/config.example.yaml README.md build/{{.PKG}}/
+      - cp dist/svcman.service dist/config.example.yaml README.md LICENSE build/{{.PKG}}/
       - tar -C build -czf build/{{.PKG}}.tar.gz {{.PKG}}
 
   deb:

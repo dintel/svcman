@@ -6,7 +6,8 @@ platform: linux
 version: ${DEB_VERSION}
 section: admin
 priority: optional
-maintainer: Dmitry Zbarski
+maintainer: Dmitry Zbarski <213088+dintel@users.noreply.github.com>
+license: Apache-2.0
 homepage: https://github.com/dintel/svcman
 description: |
   GitOps sync of podman quadlets.
@@ -28,6 +29,9 @@ contents:
     file_info: {mode: 0644}
   - src: README.md
     dst: /usr/share/doc/svcman/README.md
+    file_info: {mode: 0644}
+  - src: LICENSE
+    dst: /usr/share/doc/svcman/copyright
     file_info: {mode: 0644}
 scripts:
   postinstall: dist/deb/postinst

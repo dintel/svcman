@@ -68,13 +68,14 @@
 - Modify: `Taskfile.yml`
 - Modify: `internal/config/config_test.go`
 
-- [ ] add `LICENSE` (Apache-2.0, verbatim)
-- [ ] add `SECURITY.md`: report vulnerabilities through GitHub private vulnerability reporting, not issues; supported version = latest release
-- [ ] README: License section, CI and release badges at the top
-- [ ] `dist/nfpm.yaml`: `license: Apache-2.0`, maintainer with the noreply address, LICENSE shipped as `/usr/share/doc/svcman/copyright`; `Taskfile.yml` `package`: copy LICENSE into the archive
-- [ ] replace the home-directory path in the `internal/config/config_test.go` fixture with `/home/user/token` (cosmetic: old commits keep it)
-- [ ] run `task check` and `task deb VERSION=v0.1.0`; check `dpkg-deb -f … License Maintainer` and that `dpkg-deb -c` lists `copyright`
-- [ ] commit on `main`, push to the (still private) repo, CI green
+- [x] add `LICENSE` (Apache-2.0, verbatim)
+- [x] add `SECURITY.md`: report vulnerabilities through GitHub private vulnerability reporting, not issues; supported version = latest release
+- [x] README: License section, CI and release badges at the top
+- [x] `dist/nfpm.yaml`: `license: Apache-2.0`, maintainer with the noreply address, LICENSE shipped as `/usr/share/doc/svcman/copyright`; `Taskfile.yml` `package`: copy LICENSE into the archive
+- [x] replace the home-directory path in the `internal/config/config_test.go` fixture with `/home/user/token` (cosmetic: old commits keep it)
+- [x] run `task check` and `task deb VERSION=v0.1.0`; check `dpkg-deb -f … License Maintainer` and that `dpkg-deb -c` lists `copyright`
+  - ⚠️ nfpm's deb packager writes no `License` control field (Debian control has none; `/usr/share/doc/svcman/copyright` is the Debian way), so only `Maintainer` and `copyright` are checked
+- [x] commit on `main`, push to the (still private) repo, CI green
 
 ### Task 2: Rewrite history to the noreply address
 
